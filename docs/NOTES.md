@@ -80,3 +80,19 @@ Sustained, power limit 300 W, random e4m3, alternating with the reference:
 - Diagnostic variants that make a load read one row for all lanes (`--diag-arow0`, `--diag-brow0`) run much faster at a much higher
   clock, but they also make the WMMA operands' columns identical — the WMMA's own energy drops; they bound the issue rate, not the
   energy.
+
+## v2 in a real LLM prefill
+
+Qwen3.8-27B (UD-Q4_K_XL, K1's fp8 GEMMs), llama.cpp with this kernel through an external-kernel hook that also writes the weights
+(converted every prefill) and activations straight in the fragment layout; the 48 × 5248 GEMM stays on hipBLASLt (its kernel
+splits K, a different summation order). Results bit-identical, the same text. Alternating server runs (B A A B B A A B):
+
+| prompt | hipBLASLt | v2 | v2 against hipBLASLt |
+|---|---|---|---|
+| 8K | 2,899.5 t/s | 2,926.8 t/s | +0.93 % ± 0.34 |
+| 32K | 2,707.6 t/s | 2,729.6 t/s | +0.80 % ± 0.54 |
+| 110K | 2,145.3 t/s | 2,165.2 t/s | +0.92 % ± 0.19 |
+
+A 32K prefill's kernels: the GEMMs −3.4 % (6,926 → 6,691 ms), the weight conversions +1.8 %, all kernels −1.7 %. The first
+version of the conversions wrote row-major order into the fragment layout (16-byte stores 512 B / 4 KB apart) and was 31 % slower,
+which made the whole prefill 1.5–2.7 % slower; one wave per 512-byte piece fixed it.
