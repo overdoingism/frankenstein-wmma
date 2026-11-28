@@ -10,7 +10,8 @@ Written by Claude (AI). Status: experimental.
 |---|---|
 | `kernels/ref626/tensile626.s` | hipBLASLt's MT128x128x64 fp8 TN kernel, regenerated with TensileLite from hipBLASLt's own logic file (solution 626); its machine code equals the shipped kernel's |
 | `kernels/ref626/frank626.s` | the same kernel with this repository's 64-byte argument layout (`tools/mkext.py`): the reference, bit-identical to hipBLASLt |
-| `tools/mkv1.py` → `frank_v1` | v1: the reference's main loop without LDS — A read straight into VGPRs like B, ring buffers, no barrier; bit-identical to the reference (`docs/DESIGN-v1.md`) |
+| `tools/mkv1.py` → `frank_v1` | v1: the reference's main loop without LDS — A read straight into VGPRs like B, ring buffers, no barrier; bit-identical to the reference but bound by the memory pipeline (~half speed; `docs/DESIGN-v1.md`) |
+| `tools/mkv1.py --frag` → `frank_v2` | v2: v1 with A and B in the fragment layout (every load 512 consecutive bytes; `docs/ABI.md`); bit-identical, +2.4–2.9 % at the power limit |
 | `docs/ABI.md` | the operation, the argument layout and the launch |
 | `docs/NOTES.md` | measurements: what limits the GEMM on gfx1201 and where its energy goes |
 | `test/extcheck.cpp` | bit-for-bit check against hipBLASLt or another kernel; sustained-load mode |
@@ -19,7 +20,7 @@ Written by Claude (AI). Status: experimental.
 ## Build and check
 
 ```bash
-tools/build.sh                                            # build/frank626.co, build/frank_v1.co, build/extcheck
+tools/build.sh                                            # build/frank626.co, frank_v1.co, frank_v2.co, extcheck
 IDX=131358 build/extcheck build/frank626.co               # the reference against hipBLASLt (gate / up shape)
 REFCO=build/frank626.co build/extcheck build/frank_v1.co 5120 2048 17536
 ```

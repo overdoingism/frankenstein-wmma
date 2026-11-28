@@ -57,3 +57,15 @@ size_t sz = sizeof(x);
 void * cfg[] = { HIP_LAUNCH_PARAM_BUFFER_POINTER, &x, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz, HIP_LAUNCH_PARAM_END };
 hipModuleLaunchKernel(fn, ((M + 127) / 128) * ((N + 127) / 128), 1, 1, 128, 1, 1, 0, stream, nullptr, cfg);
 ```
+
+## The fragment layout (v2, `frank_v2`)
+
+v2 reads `A` and `B` in a permuted layout instead of row-major (`D`, `C`, the other arguments and the launch unchanged):
+
+- Rows in groups of 64 (`A` and the `B` buffer padded to a multiple of 64 rows; the padding is read, its results discarded);
+  `K` a multiple of 64 (no tail loop).
+- Group `g` occupies bytes `64·K·g .. 64·K·(g+1)`; inside it, K block `b` (64 bytes of K) occupies 4 KB at `4096·b`.
+- Inside a K block, 8 pieces of 512 bytes, piece `4h + j` (h = 0, 1; j = 0..3); in a piece, 16 bytes per lane `l` (0..31) at
+  `16·l`: row `64g + 4·(l % 16) + j`, K bytes `64b + 32h + 16·(l / 16)` .. +15.
+
+`test/extcheck.cpp` (`to_frag`) builds it from row-major data; with `FRAG=1` the kernel under test gets the permuted copies.

@@ -20,16 +20,23 @@
 # Written by Claude (AI), 2026-11-28.
 # Options: --bankfix: A slots at 132 / 148 / 164 and the offset at 180, so that every A slot is in VGPR bank 0 and every B slot in
 # bank 2 (as the input's A / B registers; v1 as first written had A slot 2 at 166, bank 2 like B); --diag-arow0 (diagnostic only,
-# WRONG results): A's lane offset without the row term, so the 16 lanes of a load read one row instead of 16.
+# WRONG results): A's lane offset without the row term, so the 16 lanes of a load read one row instead of 16; --diag-brow0: the
+# same for B (diagnostic, WRONG results): with both, an upper bound for fully coalesced loads; --frag (v2, implies --bankfix): A
+# and B in the fragment layout (docs/ABI.md, "frag64"): per 64-row group and 64-byte K block 4 KB, the 8 loads (half h, row j) of
+# a wave read 512 consecutive bytes each, lane l the 16 bytes at (4h + j) * 512 + 16 l; K blocks 4 KB apart; requires K % 64 == 0
+# (no tail loop), M and the B buffer padded to multiples of 64 rows (the bounds are rounded up).
 import re, sys
 args = [x for x in sys.argv[1:] if not x.startswith("--")]
 opts = {x for x in sys.argv[1:] if x.startswith("--")}
 src = open(args[0]).read().split("\n")
 out = args[1]
 KA = "s[sgprSrdA:sgprSrdA+3]"; KB = "s[sgprSrdB:sgprSrdB+3]"
+FRAG = "--frag" in opts
+if FRAG: opts.add("--bankfix")
 SA = [132, 148, 164] if "--bankfix" in opts else [132, 148, 166]   # A ring slots (old ValuA X0..X3 = 132..163, G2LA = 166..181)
 SB = [182, 198, 214]          # B ring slots (old G2LB / G2LB2 = 182..245)
 VAD = 180 if "--bankfix" in opts else 164                          # A's direct read offset (free in the input)
+VBD = 181                                                          # B's read offset in the fragment layout
 SOFF = [["null", "s[sgprScalarGlobalReadOffsetB+0]", "s[sgprScalarGlobalReadOffsetB+1]", "s[sgprScalarGlobalReadOffsetB+2]"],
         ["s[sgprScalarGlobalReadOffsetB+3]", "s[sgprScalarGlobalReadOffsetB+4]", "s[sgprScalarGlobalReadOffsetB+5]",
          "s[sgprScalarGlobalReadOffsetB+6]"]]
@@ -43,6 +50,11 @@ def loads(half, sa, sb):
     """the 8 b128 loads of one half (0: K bytes 0..31 of the block, 1: 32..63) into A slot sa and B slot sb"""
     r = []
     for j in range(4):
+        if FRAG:
+            o = (4 * half + j) * 512
+            r.append(f"buffer_load_b128 v[{sa + 4 * j}:{sa + 4 * j + 3}], v[{VAD}], {KA}, null offen offset:{o} scope:SCOPE_CU th:TH_LOAD_RT")
+            r.append(f"buffer_load_b128 v[{sb + 4 * j}:{sb + 4 * j + 3}], v[{VBD}], {KB}, null offen offset:{o} scope:SCOPE_CU th:TH_LOAD_RT")
+            continue
         r.append(f"buffer_load_b128 v[{sa + 4 * j}:{sa + 4 * j + 3}], v[{VAD}], {KA}, {SOFF[half][j]} offen offset:0 scope:SCOPE_CU th:TH_LOAD_RT")
         r.append(f"buffer_load_b128 v[{sb + 4 * j}:{sb + 4 * j + 3}], v[vgprGlobalReadOffsetB+0], {KB}, {SOFF[half][j]} offen offset:0 scope:SCOPE_CU th:TH_LOAD_RT")
     return r
@@ -105,6 +117,9 @@ new = src[:a_loop - (1 if align_before else 0)] + body + sets + src[z:]
 # ---- prologue: A's direct offset after A's own offset
 k = find(lambda l: l.startswith("v_add_nc_u32 v[vgprGlobalReadOffsetA+0+0], 0x10, v[vgprGlobalReadOffsetA+0+0]"))
 new_k = new.index(src[k])
+if "--diag-brow0" in opts:   # B's lane offset without the row term (diagnostic)
+    kb = next(i for i, l in enumerate(new) if l.startswith("v_add_nc_u32 v[vgprGlobalReadOffsetB+0+0], 0x10, v[vgprGlobalReadOffsetB+0+0]"))
+    new[kb:kb + 1] = ["v_mov_b32 v[vgprGlobalReadOffsetB+0+0], v[3]", new[kb]]   # v3 = B's K-byte offset, v2 * stride dropped
 new[new_k + 1:new_k + 1] = [
     "// FRANK v1: A read straight into VGPRs, B's lane map with A's wave half: row 4*(lane%16) + 64*(wave%2), K (lane/16)*16",
     "v_and_b32 v6, 15, v[vgprSerial]", "v_lshlrev_b32 v6, 2, v6", "v_bfe_u32 v7, v[vgprSerial], 5, 1", "v_lshl_add_u32 v6, v7, 6, v6",
@@ -126,6 +141,22 @@ new[q0 + 1:q1] = []
 j = new.index("label_openLoopL:")
 assert new[j + 2] == "s_cbranch_scc1 label_LoopEndL"
 new[j + 2] = "s_cbranch_scc1 label_frank_nll_0"
+# ---- v2 (fragment layout): the lane offsets, the K-block step 4096, the bounds of A / B rounded up to 64 rows
+if FRAG:
+    k = next(i for i, l in enumerate(new) if l.startswith(f"v_add3_u32 v[{VAD}], v6, v7, 0x10"))
+    new[k + 1:k + 1] = [
+        "// FRANK v2: fragment layout -- 64*K bytes per 64-row group, lane l at 16*l (+ the 8 loads' immediate offsets)",
+        "v_and_b32 v7, 31, v[vgprSerial]", "v_lshlrev_b32 v7, 4, v7",
+        "v_bfe_u32 v6, v[vgprSerial], 5, 1", "v_mul_lo_u32 v6, s[sgprStrideA0I], v6", "v_lshlrev_b32 v6, 6, v6",
+        f"v_add3_u32 v[{VAD}], v6, v7, 0x10",
+        "v_bfe_u32 v6, v[vgprSerial], 6, 1", "v_mul_lo_u32 v6, s[sgprStrideB1J], v6", "v_lshlrev_b32 v6, 6, v6",
+        f"v_add3_u32 v[{VBD}], v6, v7, 0x10"]
+    for x in "AB":
+        k = new.index(f"s_mov_b32 s[sgprGlobalReadIncs{x}+0], 64")
+        new[k] = f"s_mov_b32 s[sgprGlobalReadIncs{x}+0], 4096            // FRANK v2: a K block is 4 KB of a 64-row group"
+    for size in ("SizeI", "SizeJ"):
+        k = new.index(f"s_sub_u32 s16, s[sgpr{size}], 1")
+        new[k:k + 1] = [f"s_add_u32 s16, s[sgpr{size}], 63", "s_and_b32 s16, s16, 0xffffffc0", "s_sub_u32 s16, s16, 1"]
 # ---- register name for the offset
 new[new.index(".set vgprSerial, 246") + 1:new.index(".set vgprSerial, 246") + 1] = [f".set vgprGlobalReadOffsetAD, {VAD}"]
 open(out, "w").write("\n".join(new))

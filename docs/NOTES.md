@@ -59,3 +59,24 @@ chip (cache hierarchy, VGPR writes), not in DRAM.
 
 hipBLASLt's sibling with PrefetchGlobalRead 2 (logic solution 629, bit-identical results) makes a whole LLM prefill 1.3–2.4 %
 slower than solution 626 (PrefetchGlobalRead 1).
+
+## v1 and v2 (no LDS in the main loop)
+
+Sustained, power limit 300 W, random e4m3, alternating with the reference:
+
+| kernel | gate / up 17408 × 2048 × 5248 | down 5120 × 2048 × 17536 |
+|---|---|---|
+| reference | 218–225 TFLOPS, 8.6 cycles per WMMA | 224 TFLOPS, 8.5 |
+| v1 (A straight into VGPRs, row-major A and B) | 120 TFLOPS, 2.37 GHz, ~20 cycles per WMMA | 71 TFLOPS, 2.83 GHz |
+| v2 (A and B in the fragment layout) | 225–228 TFLOPS (+2.4 % in alternating pairs), 8.5 | 231 TFLOPS (+2.9 %), 8.3 |
+
+- v1 is bound by the memory pipeline: each of its 16 loads per K block touches 16 rows far apart (A rows `4·(l % 16) + j` are
+  `4 K` bytes apart); its waves stall issuing loads (thread trace: 80–280 K cycles per wave on `buffer_load`, 95–155 K waiting).
+  The reference's A loads touch 8 rows of 64 bytes each and go through LDS; its B loads have v1's pattern and already keep the
+  pipeline near its limit.
+- v2 reads 512 consecutive bytes per load. The clock stays (same power), the WMMA issue rate rises: about 3 % less energy per
+  operation. Less than the LDS's 11 % in the ablation: v2 reads every A byte twice (two waves) and issues 16 loads per K block
+  instead of 12 + LDS.
+- Diagnostic variants that make a load read one row for all lanes (`--diag-arow0`, `--diag-brow0`) run much faster at a much higher
+  clock, but they also make the WMMA operands' columns identical — the WMMA's own energy drops; they bound the issue rate, not the
+  energy.

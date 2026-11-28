@@ -29,6 +29,23 @@ static_assert(sizeof(ext_args) == 64, "our layout is 64 bytes");
 
 static const char * SOL626 = "Cijk_Alik_Bljk_F8SS_BH_Bias_SHB_HA_S_SAB_SCD_SAV_UserArgs_MT128x128x64_MI16x16x1_SN_LDSB0_AFC1_AG0_AFEM1_AFEM1_ASEM1_CLR1_CADS0_DTLA0_DTLB0_DTVA0_DTVB1_DTVSM0_DPLBn1_EPS1_ELFLR0_EMLLn1_FDSI0_GRPM1_GRVWA16_GRVWB16_GSUn1_GSUAMB_GSUC0_GSUWGMRR0_GLS0_ISA1201_IU1_K1_LDSTI0_LBSPPA256_LBSPPB0_LBSPPM0_LPA32_LPB0_LPM0_LRVW16_LWPMn1_MIAV1_MIWT4_4_MO40_MGRIPMn1_NTn1_NTA0_NTB0_NTC0_NTD0_NTM0_NEPBS0_NLCA1_NLCB2_ONLL0_PGR1_PLR1_PKA0_SGROBn1_SIA3_SS1_SU32_SUM0_SUS256_SPO0_SRVW0_SSO0_SVW4_SK0_SKFTR0_SKXCCM0_SGRO0_TIN0_TLDS1_TLDSM1_ULSGRO0_USL1_UIOFGRO0_USFGROn1_VSn1_VWA4_VWB4_WSGRA0_WSGRB0_WS32_WG32_4_1_WGM8_WGMXCC1_WGMXCCGn1";
 
+// FRAG=1: the kernel under test reads A and B in the fragment layout (docs/ABI.md): rows padded to 64, per 64-row group and 64-byte
+// K block 4 KB, the 8 loads (half h, row j) 512 bytes each, lane l's 16 bytes at (4h + j) * 512 + 16 l = row 4 (l % 16) + j,
+// K bytes 32 h + 16 (l / 16) .. +15 of the block; the reference reads the usual row-major copies.
+static std::vector<uint8_t> to_frag(const std::vector<uint8_t> & src, const int R, const int K) {
+    const int Rp = (R + 63) / 64 * 64, KB = K / 64;
+    std::vector<uint8_t> dst((size_t) Rp * K, 0);
+    for (int g = 0; g < Rp / 64; ++g) for (int b = 0; b < KB; ++b) for (int h = 0; h < 2; ++h) for (int j = 0; j < 4; ++j)
+        for (int l = 0; l < 32; ++l) {
+            const int row = 64 * g + 4 * (l % 16) + j;
+            if (row >= R) continue;
+            const size_t d = (((size_t) g * KB + b) * 8 + 4 * h + j) * 512 + 16 * l;
+            const size_t o = (size_t) row * K + 64 * b + 32 * h + 16 * (l / 16);
+            memcpy(&dst[d], &src[o], 16);
+        }
+    return dst;
+}
+
 static uint8_t rand_e4m3(std::mt19937 & rng) {
     const uint32_t r = rng();
     const uint32_t e = 4 + (r % 7), m = (r >> 8) & 7, s = (r >> 16) & 1;
@@ -59,6 +76,14 @@ int main(int argc, char ** argv) {
     CHECK(hipMemcpy(a, ha.data(), ha.size(), hipMemcpyHostToDevice)); CHECK(hipMemcpy(b, hb.data(), hb.size(), hipMemcpyHostToDevice));
     CHECK(hipMemcpy(av, hav.data(), M * 4, hipMemcpyHostToDevice)); CHECK(hipMemcpy(sb, &hsb, 4, hipMemcpyHostToDevice));
     CHECK(hipMemcpy(c, hc.data(), hc.size() * 4, hipMemcpyHostToDevice));
+    uint8_t * ax = a; uint8_t * bx = b;   // the operands the kernel under test reads
+    if (getenv("FRAG")) {
+        if (K % 64 != 0) { fprintf(stderr, "FRAG needs K %% 64 == 0\n"); return 2; }
+        const std::vector<uint8_t> fa = to_frag(ha, M, K), fb = to_frag(hb, N, K);
+        CHECK(hipMalloc(&ax, fa.size())); CHECK(hipMalloc(&bx, fb.size()));
+        CHECK(hipMemcpy(ax, fa.data(), fa.size(), hipMemcpyHostToDevice)); CHECK(hipMemcpy(bx, fb.data(), fb.size(), hipMemcpyHostToDevice));
+        printf("# kernel under test: A and B in the fragment layout (%zu + %zu bytes)\n", fa.size(), fb.size());
+    }
 
     // hipBLASLt as lf_blt_gemm_q
     hipblasLtHandle_t h; CHECKB(hipblasLtCreate(&h));
@@ -110,7 +135,7 @@ int main(int argc, char ** argv) {
         CHECKB(hipblasLtMatmul(h, desc, av, a, la, b, lb, &beta, cc ? cc : d, lc, d, lc, &res[bi].algo, ws, res[bi].workspaceSize, 0));
     };
     auto run_ext = [&](float * d, const float * cc, float beta) {
-        ext_args x{d, cc ? cc : d, a, b, av, sb, (uint32_t) M, (uint32_t) N, (uint32_t) K, beta};
+        ext_args x{d, cc ? cc : d, ax, bx, av, sb, (uint32_t) M, (uint32_t) N, (uint32_t) K, beta};
         size_t sz = sizeof(x);
         void * cfg[] = { HIP_LAUNCH_PARAM_BUFFER_POINTER, &x, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz, HIP_LAUNCH_PARAM_END };
         CHECK(hipModuleLaunchKernel(fn, gx, 1, 1, 128, 1, 1, 0, 0, nullptr, cfg));
