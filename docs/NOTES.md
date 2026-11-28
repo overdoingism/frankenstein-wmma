@@ -83,7 +83,7 @@ Sustained, power limit 300 W, random e4m3, alternating with the reference:
 
 ## v2 in a real LLM prefill
 
-Qwen3.8-27B (UD-Q4_K_XL, K1's fp8 GEMMs), llama.cpp with this kernel through an external-kernel hook that also writes the weights
+Qwen3.8-27B (UD-Q4_K_XL), llama.cpp whose linear layers run as fp8 GEMMs, with this kernel through an external-kernel hook that also writes the weights
 (converted every prefill) and activations straight in the fragment layout; the 48 × 5248 GEMM stays on hipBLASLt (its kernel
 splits K, a different summation order). Results bit-identical, the same text. Alternating server runs (B A A B B A A B):
 
