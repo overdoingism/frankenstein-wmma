@@ -1,0 +1,17 @@
+#!/bin/bash
+# build.sh: assemble the kernels into code objects and build the test program into build/.
+#   build/frank626.co  reference: hipBLASLt's MT128x128x64 fp8 TN kernel (TensileLite logic solution 626) in our argument layout
+#   build/frank_v1.co  v1: the reference's main loop without LDS (tools/mkv1.py)
+#   build/extcheck     bit-for-bit comparison against hipBLASLt or another code object; sustained-load mode for power probes
+# ROCM_PATH: a ROCm with clang for gfx1201 and hipBLASLt (default: the ROCm 10 wheel used here).  Written by Claude (AI), 2026-11-28.
+set -e
+cd "$(dirname "$0")/.."
+ROCM_PATH=${ROCM_PATH:-$HOME/rocm10-venv/lib/python3.12/site-packages/_rocm_sdk_devel}
+CL=$ROCM_PATH/lib/llvm/bin/clang
+mkdir -p build
+asm() { $CL -x assembler -target amdgcn-amd-amdhsa -mcode-object-version=4 -mcpu=gfx1201 -c -o build/$2.o "$1" && $CL -target amdgcn-amd-amdhsa -mcpu=gfx1201 -o build/$2.co build/$2.o; }
+asm kernels/ref626/frank626.s frank626
+python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v1.s
+asm build/frank_v1.s frank_v1
+$ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/extcheck.cpp -lhipblaslt -o build/extcheck
+ls -l build/*.co build/extcheck
