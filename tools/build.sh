@@ -3,6 +3,7 @@
 #   build/frank626.co  reference: hipBLASLt's MT128x128x64 fp8 TN kernel (TensileLite logic solution 626) in our argument layout
 #   build/frank_v1.co  v1: the reference's main loop without LDS (tools/mkv1.py)
 #   build/frank_v2.co  v2: v1 with A and B in the fragment layout (tools/mkv1.py --frag; docs/ABI.md)
+#   build/frank_v2_glu.co  v2 for a SwiGLU's gate / up weights interleaved, the GLU and its channel amax in the epilogue (--glu)
 #   build/extcheck     bit-for-bit comparison against hipBLASLt or another code object; sustained-load mode for power probes
 # ROCM_PATH: a ROCm with clang for gfx1201 and hipBLASLt (default: the ROCm 10 wheel used here).  Written by Claude (AI), 2026-11-28.
 set -e
@@ -16,5 +17,7 @@ python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v1.s
 asm build/frank_v1.s frank_v1
 python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2.s --frag
 asm build/frank_v2.s frank_v2
+python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2_glu.s --frag --glu
+asm build/frank_v2_glu.s frank_v2_glu
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/extcheck.cpp -lhipblaslt -o build/extcheck
 ls -l build/*.co build/extcheck

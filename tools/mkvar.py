@@ -13,6 +13,8 @@
 #                   are 8 cycles apart and the latency is far below 16 x 8 cycles).  Check the results (build/extcheck).
 #   --valu N        N independent dummy VALU instructions (v_xor_b32 v254, v255, v255; v254 / v255 are unused) after each of A's
 #                   loads in the main loop: a lower bound of decoding narrower weights in the loop (results unchanged, the time not)
+#   --ahalf         A's main-loop loads read 8 bytes per lane instead of 16 (buffer_load_b64 into the slot's first half): the bytes
+#                   of 4-bit weights read in the loop (results wrong; with --valu a model of decoding MXFP4 in the loop)
 #   --ldd           the row stride of D and C from a 9th argument (u32 at offset 64, kernarg segment 72 bytes) instead of M: the
 #                   GEMM of a block of A's rows writes into a larger D (K1 converts and multiplies the weights in row chunks)
 # The WMMA sequence and operand bytes do not change, so the results stay bit-identical (check with build/extcheck).
@@ -21,7 +23,7 @@ import re, sys
 
 args = sys.argv[1:]
 src, dst = args[0], args[1]
-opt = {"cu": False, "th_a": None, "th_b": None, "prefetch": 0, "dep": None, "ldd": False, "valu": 0}
+opt = {"cu": False, "th_a": None, "th_b": None, "prefetch": 0, "dep": None, "ldd": False, "valu": 0, "ahalf": False}
 i = 2
 while i < len(args):
     a = args[i]
@@ -32,6 +34,7 @@ while i < len(args):
     elif a == "--dep": i += 1; opt["dep"] = int(args[i])
     elif a == "--ldd": opt["ldd"] = True
     elif a == "--valu": i += 1; opt["valu"] = int(args[i])
+    elif a == "--ahalf": opt["ahalf"] = True
     else: sys.exit(f"unknown option {a}")
     i += 1
 
@@ -68,8 +71,10 @@ for li, line in enumerate(L):
         if "s[sgprSrdB:" in line and opt["th_b"]: th = opt["th_b"]; n_b += 1
         if th:
             line = re.sub(r"th:TH_LOAD_[A-Z_]+", "th:TH_LOAD_" + th, line)
+    if opt["ahalf"] and in_loop and line.startswith("buffer_load_b128") and "s[sgprSrdA:" in line:
+        line = re.sub(r"buffer_load_b128 v\[(\d+):(\d+)\]", lambda m: f"buffer_load_b64 v[{m.group(1)}:{int(m.group(1)) + 1}]", line)
     out.append(line)
-    if opt["valu"] and in_loop and line.startswith("buffer_load_b128") and "s[sgprSrdA:" in line:
+    if opt["valu"] and in_loop and line.startswith("buffer_load_b") and "s[sgprSrdA:" in line:
         out += ["v_xor_b32 v254, v255, v255                                 // dummy VALU (mkvar.py --valu)"] * opt["valu"]; n_valu += 1
     if opt["prefetch"] and line.strip() == "label_ASM_Start:":
         for k in range(opt["prefetch"]):
