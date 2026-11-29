@@ -30,7 +30,8 @@
 # M = 2F; the epilogue computes D as before, then silu(gate) * up with the instructions the HIP compiler emits for ggml-cuda's
 # op_silu (x / (1 + expf(-x))) and writes the F-channel GLU output (row-major, token stride F) where D would go, and folds each
 # channel's max |value| into the u32 array at the C argument (atomic max of the float bits).  Bit-identical to the two GEMMs and
-# ggml-cuda's GLU kernel.  Full tiles only (M % 128 == 0, N % 128 == 0), beta 0.
+# ggml-cuda's GLU kernel.  M % 128 == 0 (F % 64 == 0); any N (a partial last token tile: its stores beyond N are dropped by the
+# buffer's size, its values left out of the channel amax); beta 0.
 # v2 also relaxes the wait between two K steps (added 2026-11-29): s_wait_alu depctr_va_vdst(0) before a WMMA that reads the
 # accumulators of the step before becomes depctr_va_vdst(15), so the next step's WMMA j waits for the step before's WMMA j only
 # (WMMAs of one pipeline complete in order; the dependent latency is 8 cycles, test/wmmalat.cpp, the next step's WMMA j comes 15
@@ -200,7 +201,8 @@ if "--glu" in opts:
     for i, l in enumerate(new):
         if l.strip() == ".amdhsa_next_free_sgpr 80 // sgprs":
             new[i] = l.replace("80", "88")
-    # the full-tile path is the only one: the host takes M % 128 == 0, N % 128 == 0, beta 0 (GSU is 1 in this argument layout)
+    # the full-tile path is the only one: the host takes M % 128 == 0 and beta 0 (GSU is 1 in this argument layout); a partial
+    # last token tile goes through it too (the output's size drops its stores beyond N, the amax leaves those tokens out)
     for lab in ("label_GW_B0_FD0_VW4_GSU1_Else", "label_GW_B0_FD0_VW4_GSU1_Then"):
         k = new.index(f"s_cbranch_scc1 {lab}")
         new[k] = f"// FRANK glu: no edge tiles (was s_cbranch_scc1 {lab})"
@@ -214,15 +216,22 @@ if "--glu" in opts:
         if l.startswith("v_add_lshl_u32 v141, v135, v132, 2") and not seen_off:
             seen_off = True
             out_r += [l, "// FRANK glu: GLU output (F = M / 2 channels, rows 4q + 0, 1 gate and 4q + 2, 3 up of channels 2q, 2q + 1):",
-                      "// element (token, 2q) = D's (token, 4q) / 2, the base SrdD - 128 wg1 * StrideD1 * 2, a token StrideD1 * 2",
-                      "v_lshrrev_b32 v184, 1, v141", "v_mov_b32 v200, 0", "v_mov_b32 v201, 0",
+                      "// element (token, 2q) at byte (token F + 2q) 4 = D's / 2; the SRD's base goes back to the output's start (D's",
+                      "// wg1 tile offset 128 wg1 StrideD1 4 off), its size N F 4 (a partial last tile's stores beyond N are dropped), the",
+                      "// lane offset v184 carries the tile and moves a token (StrideD1 2) a store; v199: the store's token (amax only below N)",
+                      "v_lshrrev_b32 v184, 1, v141", "v_mov_b32 v200, 0", "v_mov_b32 v201, 0", "v_mov_b32 v199, v133",
                       "s_mul_i32 s82, s[sgprWorkGroup1], s[sgprStrideD1J]", "s_mul_hi_u32 s83, s[sgprWorkGroup1], s[sgprStrideD1J]",
-                      "s_lshl_b64 s[82:83], s[82:83], 8", "s_sub_u32 s[sgprSrdD+0], s[sgprSrdD+0], s82",
-                      "s_subb_u32 s[sgprSrdD+1], s[sgprSrdD+1], s83"]
+                      "s_lshl_b64 s[84:85], s[82:83], 9", "s_sub_u32 s[sgprSrdD+0], s[sgprSrdD+0], s84",
+                      "s_subb_u32 s[sgprSrdD+1], s[sgprSrdD+1], s85", "s_lshl_b32 s82, s82, 8", "v_add_nc_u32 v184, s82, v184",
+                      "s_mul_i32 s82, s[sgprSizeJ], s[sgprStrideD1J]", "s_lshl_b32 s[sgprSrdD+2], s82, 1"]
             continue
         if l.startswith("s_lshl_b32 s8, s[sgprStrideD1J], 2"):
-            out_r.append("s_lshl_b32 s8, s[sgprStrideD1J], 1                        // FRANK glu: a token of the GLU output"); n_adv += 1
+            out_r += ["s_lshl_b32 s8, s[sgprStrideD1J], 1                        // FRANK glu: a token of the GLU output",
+                      "v_add_nc_u32 v184, s8, v184", "v_add_nc_u32 v199, 1, v199"]
+            n_adv += 1
             continue
+        if l.startswith("s_add_u32 s[sgprSrdD+0], s[sgprSrdD+0], s8") or l.startswith("s_addc_u32 s[sgprSrdD+1], s[sgprSrdD+1], 0"):
+            continue   # FRANK glu: the base stays, the lane offset moves
         m = re.match(r"buffer_store_b128 v\[(\d+):(\d+)\], v141, s\[sgprSrdD:sgprSrdD\+3\], null offen offset:0 scope:SCOPE_CU th:TH_STORE_RT", l)
         if m:
             x = int(m.group(1)); o0, o1 = (186, 187) if n_st % 2 == 0 else (188, 189)
@@ -230,7 +239,9 @@ if "--glu" in opts:
             for X, O, U in ((f"v{x}", f"v{o0}", f"v{x + 2}"), (f"v{x + 1}", f"v{o1}", f"v{x + 3}")):
                 out_r += [t.format(X=X, O=O, **TMP) for t in SILU]
                 out_r.append(f"v_mul_f32 {O}, {U}, {O}")
-            out_r += [f"v_max_num_f32 v200, v200, |v{o0}|", f"v_max_num_f32 v201, v201, |v{o1}|",
+            out_r += ["v_cmp_gt_u32 vcc_lo, s[sgprSizeJ], v199", "s_wait_alu depctr_va_vcc(0)",
+                      f"v_cndmask_b32 v196, 0, v{o0}, vcc_lo", f"v_cndmask_b32 v197, 0, v{o1}, vcc_lo",
+                      "v_max_num_f32 v200, v200, |v196|", "v_max_num_f32 v201, v201, |v197|",
                       f"buffer_store_b64 v[{o0}:{o1}], v184, s[sgprSrdD:sgprSrdD+3], null offen offset:0 scope:SCOPE_CU th:TH_STORE_RT"]
             n_st += 1
             continue
