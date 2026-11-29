@@ -25,6 +25,11 @@
 # and B in the fragment layout (docs/ABI.md, "frag64"): per 64-row group and 64-byte K block 4 KB, the 8 loads (half h, row j) of
 # a wave read 512 consecutive bytes each, lane l the 16 bytes at (4h + j) * 512 + 16 l; K blocks 4 KB apart; requires K % 64 == 0
 # (no tail loop), M and the B buffer padded to multiples of 64 rows (the bounds are rounded up).
+# v2 also relaxes the wait between two K steps (added 2026-11-29): s_wait_alu depctr_va_vdst(0) before a WMMA that reads the
+# accumulators of the step before becomes depctr_va_vdst(15), so the next step's WMMA j waits for the step before's WMMA j only
+# (WMMAs of one pipeline complete in order; the dependent latency is 8 cycles, test/wmmalat.cpp, the next step's WMMA j comes 15
+# WMMAs later).  Same instructions and order, bit-identical; +0.2-0.3 % in a real prefill (docs/NOTES.md).  --dep0 keeps the
+# wait for all 16 (v2 as first written).
 import re, sys
 args = [x for x in sys.argv[1:] if not x.startswith("--")]
 opts = {x for x in sys.argv[1:] if x.startswith("--")}
@@ -157,6 +162,19 @@ if FRAG:
     for size in ("SizeI", "SizeJ"):
         k = new.index(f"s_sub_u32 s16, s[sgpr{size}], 1")
         new[k:k + 1] = [f"s_add_u32 s16, s[sgpr{size}], 63", "s_and_b32 s16, s16, 0xffffffc0", "s_sub_u32 s16, s16, 1"]
+# ---- v2: the wait between two K steps for the oldest WMMA only (see the header; --dep0 keeps the full wait)
+if FRAG and "--dep0" not in opts:
+    def next_instr(j):   # the next instruction (skips comments, blank lines and load waits)
+        while j < len(new):
+            t = new[j].strip()
+            if t and not t.startswith("//") and not t.startswith("s_wait_loadcnt"): return t
+            j += 1
+        return ""
+    n_dep = 0
+    for i, l in enumerate(new):
+        if l.strip().startswith("s_wait_alu depctr_va_vdst(0)") and next_instr(i + 1).startswith("v_wmma"):
+            new[i] = l.replace("depctr_va_vdst(0)", "depctr_va_vdst(15)"); n_dep += 1
+    assert n_dep == 18, n_dep
 # ---- register name for the offset
 new[new.index(".set vgprSerial, 246") + 1:new.index(".set vgprSerial, 246") + 1] = [f".set vgprGlobalReadOffsetAD, {VAD}"]
 open(out, "w").write("\n".join(new))

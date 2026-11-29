@@ -114,6 +114,13 @@ which made the whole prefill 1.5–2.7 % slower; one wave per 512-byte piece fix
 
 Where the second read of A hits does not change the energy; the other waves of a SIMD hide the drain between K steps.
 
+The wait `(15)` is part of v2 since 2026-11-29 (`tools/mkv1.py --frag`; `--dep0` gives v2 as first written; the code object is
+byte-identical to the variant measured here). Safe by a wide margin: a chain of dependent WMMAs on one accumulator takes 8 cycles
+per WMMA, the issue interval (`test/wmmalat.cpp`), and the next K step's WMMA j comes 15 WMMAs after the step before's. Checked
+bit for bit against hipBLASLt (`extcheck`, 168 comparisons) and in a real prefill (177 checks). In the LLM prefill below, 16
+alternating server runs against v2 with the full wait: +0.31 % ± 0.24 (8K), +0.22 % ± 0.32 (32K), +0.22 % ± 0.09 (110K), the
+same text.
+
 ## The row-stride variant and row blocks
 
 `mkvar.py --ldd` takes the row stride of D and C from a 9th argument (offset 64, 72-byte arguments), so that a block of A's rows
