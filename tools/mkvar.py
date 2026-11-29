@@ -11,6 +11,8 @@
 #                   once the oldest 16 - N WMMAs of the step before are done instead of all 16 (WMMAs of one pipeline complete
 #                   in order; with N <= 15 the first WMMA of the next step waits for the first of the step before, the later ones
 #                   are 8 cycles apart and the latency is far below 16 x 8 cycles).  Check the results (build/extcheck).
+#   --valu N        N independent dummy VALU instructions (v_xor_b32 v254, v255, v255; v254 / v255 are unused) after each of A's
+#                   loads in the main loop: a lower bound of decoding narrower weights in the loop (results unchanged, the time not)
 #   --ldd           the row stride of D and C from a 9th argument (u32 at offset 64, kernarg segment 72 bytes) instead of M: the
 #                   GEMM of a block of A's rows writes into a larger D (K1 converts and multiplies the weights in row chunks)
 # The WMMA sequence and operand bytes do not change, so the results stay bit-identical (check with build/extcheck).
@@ -19,7 +21,7 @@ import re, sys
 
 args = sys.argv[1:]
 src, dst = args[0], args[1]
-opt = {"cu": False, "th_a": None, "th_b": None, "prefetch": 0, "dep": None, "ldd": False}
+opt = {"cu": False, "th_a": None, "th_b": None, "prefetch": 0, "dep": None, "ldd": False, "valu": 0}
 i = 2
 while i < len(args):
     a = args[i]
@@ -29,12 +31,14 @@ while i < len(args):
     elif a == "--prefetch": i += 1; opt["prefetch"] = int(args[i])
     elif a == "--dep": i += 1; opt["dep"] = int(args[i])
     elif a == "--ldd": opt["ldd"] = True
+    elif a == "--valu": i += 1; opt["valu"] = int(args[i])
     else: sys.exit(f"unknown option {a}")
     i += 1
 
 L = open(src).read().split("\n")
 out = []
-n_a = n_b = n_dep = 0
+n_a = n_b = n_dep = n_valu = 0
+in_loop = False
 def next_instr(j):   # the next line that is an instruction (skips comments, blank lines and load waits)
     while j < len(L):
         t = L[j].strip()
@@ -42,6 +46,8 @@ def next_instr(j):   # the next line that is an instruction (skips comments, bla
         j += 1
     return ""
 for li, line in enumerate(L):
+    if line.strip() == "label_LoopBeginL:": in_loop = True
+    if line.strip() == "label_frank_nll_0:": in_loop = False
     if opt["dep"] is not None and line.strip().startswith("s_wait_alu depctr_va_vdst(0)") and next_instr(li + 1).startswith("v_wmma"):
         line = line.replace("depctr_va_vdst(0)", f"depctr_va_vdst({opt['dep']})"); n_dep += 1
     if opt["ldd"]:
@@ -63,9 +69,11 @@ for li, line in enumerate(L):
         if th:
             line = re.sub(r"th:TH_LOAD_[A-Z_]+", "th:TH_LOAD_" + th, line)
     out.append(line)
+    if opt["valu"] and in_loop and line.startswith("buffer_load_b128") and "s[sgprSrdA:" in line:
+        out += ["v_xor_b32 v254, v255, v255                                 // dummy VALU (mkvar.py --valu)"] * opt["valu"]; n_valu += 1
     if opt["prefetch"] and line.strip() == "label_ASM_Start:":
         for k in range(opt["prefetch"]):
             # offset relative to this instruction (8 bytes each); the target ranges are approximate
             out.append(f"s_prefetch_inst_pc_rel {2048 * k - 8 * k}, null, 31                 // instruction prefetch (mkvar.py)")
 open(dst, "w").write("\n".join(out))
-print(f"{dst}: cu={opt['cu']} A loads changed {n_a}, B loads changed {n_b}, prefetch {opt['prefetch']}, dependency waits changed {n_dep}", file=sys.stderr)
+print(f"{dst}: cu={opt['cu']} A loads changed {n_a}, B loads changed {n_b}, prefetch {opt['prefetch']}, dependency waits changed {n_dep}, A loads with dummy VALU {n_valu}", file=sys.stderr)

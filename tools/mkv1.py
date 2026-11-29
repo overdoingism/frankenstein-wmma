@@ -25,6 +25,12 @@
 # and B in the fragment layout (docs/ABI.md, "frag64"): per 64-row group and 64-byte K block 4 KB, the 8 loads (half h, row j) of
 # a wave read 512 consecutive bytes each, lane l the 16 bytes at (4h + j) * 512 + 16 l; K blocks 4 KB apart; requires K % 64 == 0
 # (no tail loop), M and the B buffer padded to multiples of 64 rows (the bounds are rounded up).
+# --glu (with --frag; added 2026-11-29): the gate and up projections of a SwiGLU FFN as one GEMM whose weight rows come in groups of
+# four (4q, 4q + 1: gate channels 2q, 2q + 1; 4q + 2, 4q + 3: up channels 2q, 2q + 1 -- the same lane holds all four of a token),
+# M = 2F; the epilogue computes D as before, then silu(gate) * up with the instructions the HIP compiler emits for ggml-cuda's
+# op_silu (x / (1 + expf(-x))) and writes the F-channel GLU output (row-major, token stride F) where D would go, and folds each
+# channel's max |value| into the u32 array at the C argument (atomic max of the float bits).  Bit-identical to the two GEMMs and
+# ggml-cuda's GLU kernel.  Full tiles only (M % 128 == 0, N % 128 == 0), beta 0.
 # v2 also relaxes the wait between two K steps (added 2026-11-29): s_wait_alu depctr_va_vdst(0) before a WMMA that reads the
 # accumulators of the step before becomes depctr_va_vdst(15), so the next step's WMMA j waits for the step before's WMMA j only
 # (WMMAs of one pipeline complete in order; the dependent latency is 8 cycles, test/wmmalat.cpp, the next step's WMMA j comes 15
@@ -175,6 +181,74 @@ if FRAG and "--dep0" not in opts:
         if l.strip().startswith("s_wait_alu depctr_va_vdst(0)") and next_instr(i + 1).startswith("v_wmma"):
             new[i] = l.replace("depctr_va_vdst(0)", "depctr_va_vdst(15)"); n_dep += 1
     assert n_dep == 18, n_dep
+# ---- --glu (v2 only): the gate / up GEMM with the SwiGLU and its channel amax in the epilogue (see the header)
+if "--glu" in opts:
+    assert FRAG, "--glu needs --frag"
+    SILU = [   # x / (1 + expf(-x)) as the HIP compiler emits it at -O3 for gfx1201 (ggml-cuda's op_silu): {X} in, {O} out, t0..t4 temps
+        "v_mul_f32 {O}, 0xbfb8aa3b, {X}", "v_cmp_nlt_f32 vcc_lo, 0x42ce8ed0, {X}", "v_fma_f32 {t0}, 0xbfb8aa3b, {X}, -{O}",
+        "v_rndne_f32 {t1}, {O}", "v_fmamk_f32 {t0}, {X}, 0xb2a5705f, {t0}", "v_sub_f32 {O}, {O}, {t1}", "v_add_f32 {O}, {O}, {t0}",
+        "v_cvt_i32_f32 {t0}, {t1}", "v_exp_f32 {O}, {O}", "v_ldexp_f32 {O}, {O}, {t0}", "s_wait_alu depctr_va_vcc(0)",
+        "v_cndmask_b32 {O}, 0, {O}, vcc_lo", "v_cmp_ngt_f32 vcc_lo, 0xc2b17218, {X}", "s_wait_alu depctr_va_vcc(0)",
+        "v_cndmask_b32 {O}, 0x7f800000, {O}, vcc_lo", "v_add_f32 {O}, 1.0, {O}", "v_div_scale_f32 {t0}, null, {O}, {O}, {X}",
+        "v_div_scale_f32 {t3}, vcc_lo, {X}, {O}, {X}", "v_rcp_f32 {t1}, {t0}", "v_fma_f32 {t2}, -{t0}, {t1}, 1.0",
+        "v_fmac_f32 {t1}, {t2}, {t1}", "v_mul_f32 {t2}, {t3}, {t1}", "v_fma_f32 {t4}, -{t0}, {t2}, {t3}", "v_fmac_f32 {t2}, {t4}, {t1}",
+        "v_fma_f32 {t0}, -{t0}, {t2}, {t3}", "s_wait_alu depctr_va_vcc(0)", "v_div_fmas_f32 {t0}, {t0}, {t1}, {t2}",
+        "v_div_fixup_f32 {O}, {t0}, {O}, {X}"]
+    TMP = dict(t0="v190", t1="v191", t2="v192", t3="v193", t4="v194")
+    k = new.index("s_load_b32 s45, s[sgprKernArgAddress:sgprKernArgAddress+1], 60                      // beta")
+    new[k + 1:k + 1] = ["s_load_b64 s[80:81], s[sgprKernArgAddress:sgprKernArgAddress+1], 8                   // FRANK glu: the channel amax (C slot)"]
+    for i, l in enumerate(new):
+        if l.strip() == ".amdhsa_next_free_sgpr 80 // sgprs":
+            new[i] = l.replace("80", "88")
+    # the full-tile path is the only one: the host takes M % 128 == 0, N % 128 == 0, beta 0 (GSU is 1 in this argument layout)
+    for lab in ("label_GW_B0_FD0_VW4_GSU1_Else", "label_GW_B0_FD0_VW4_GSU1_Then"):
+        k = new.index(f"s_cbranch_scc1 {lab}")
+        new[k] = f"// FRANK glu: no edge tiles (was s_cbranch_scc1 {lab})"
+    a = new.index("label_GW_B0_FD0_VW4_GSU1_NonEdge:")
+    b = new.index("label_GW_B0_FD0_VW4_GSU1_NonEdgeEnd:")
+    reg = new[a:b]
+    out_r = []
+    n_st = n_adv = 0
+    seen_off = False
+    for l in reg:
+        if l.startswith("v_add_lshl_u32 v141, v135, v132, 2") and not seen_off:
+            seen_off = True
+            out_r += [l, "// FRANK glu: GLU output (F = M / 2 channels, rows 4q + 0, 1 gate and 4q + 2, 3 up of channels 2q, 2q + 1):",
+                      "// element (token, 2q) = D's (token, 4q) / 2, the base SrdD - 128 wg1 * StrideD1 * 2, a token StrideD1 * 2",
+                      "v_lshrrev_b32 v184, 1, v141", "v_mov_b32 v200, 0", "v_mov_b32 v201, 0",
+                      "s_mul_i32 s82, s[sgprWorkGroup1], s[sgprStrideD1J]", "s_mul_hi_u32 s83, s[sgprWorkGroup1], s[sgprStrideD1J]",
+                      "s_lshl_b64 s[82:83], s[82:83], 8", "s_sub_u32 s[sgprSrdD+0], s[sgprSrdD+0], s82",
+                      "s_subb_u32 s[sgprSrdD+1], s[sgprSrdD+1], s83"]
+            continue
+        if l.startswith("s_lshl_b32 s8, s[sgprStrideD1J], 2"):
+            out_r.append("s_lshl_b32 s8, s[sgprStrideD1J], 1                        // FRANK glu: a token of the GLU output"); n_adv += 1
+            continue
+        m = re.match(r"buffer_store_b128 v\[(\d+):(\d+)\], v141, s\[sgprSrdD:sgprSrdD\+3\], null offen offset:0 scope:SCOPE_CU th:TH_STORE_RT", l)
+        if m:
+            x = int(m.group(1)); o0, o1 = (186, 187) if n_st % 2 == 0 else (188, 189)
+            out_r.append(f"// FRANK glu: silu(v{x}) * v{x + 2}, silu(v{x + 1}) * v{x + 3}")
+            for X, O, U in ((f"v{x}", f"v{o0}", f"v{x + 2}"), (f"v{x + 1}", f"v{o1}", f"v{x + 3}")):
+                out_r += [t.format(X=X, O=O, **TMP) for t in SILU]
+                out_r.append(f"v_mul_f32 {O}, {U}, {O}")
+            out_r += [f"v_max_num_f32 v200, v200, |v{o0}|", f"v_max_num_f32 v201, v201, |v{o1}|",
+                      f"buffer_store_b64 v[{o0}:{o1}], v184, s[sgprSrdD:sgprSrdD+3], null offen offset:0 scope:SCOPE_CU th:TH_STORE_RT"]
+            n_st += 1
+            continue
+        if l.strip() == "s_branch label_GW_End_1" and n_st == 32:
+            out_r += ["// FRANK glu: the channel amax -- lanes l and l + 16 hold the same channels; lanes 0..15 fold them in",
+                      "s_mov_b32 s82, 0x76543210", "s_mov_b32 s83, 0xfedcba98",
+                      "v_permlanex16_b32 v196, v200, s82, s83", "v_permlanex16_b32 v197, v201, s82, s83",
+                      "v_max_num_f32 v200, v200, v196", "v_max_num_f32 v201, v201, v197",
+                      "v_lshlrev_b32 v198, 1, v132                                // channel 2q (= row 4q / 2) in bytes",
+                      "s_wait_kmcnt 0", "s_mov_b64 s[84:85], s[80:81]", "s_mov_b32 s86, BufferOOB", "s_mov_b32 s87, Srd127_96",
+                      "s_mov_b32 s82, exec_lo", "s_mov_b32 exec_lo, 0xffff",
+                      "buffer_atomic_max_u32 v200, v198, s[84:87], null offen offset:0",
+                      "buffer_atomic_max_u32 v201, v198, s[84:87], null offen offset:4",
+                      "s_mov_b32 exec_lo, s82", l]
+            continue
+        out_r.append(l)
+    assert seen_off and n_st == 32 and n_adv == 31, (seen_off, n_st, n_adv)
+    new[a:b] = out_r
 # ---- register name for the offset
 new[new.index(".set vgprSerial, 246") + 1:new.index(".set vgprSerial, 246") + 1] = [f".set vgprGlobalReadOffsetAD, {VAD}"]
 open(out, "w").write("\n".join(new))
