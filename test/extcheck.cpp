@@ -27,7 +27,8 @@ struct ext_args { float * d; const float * c; const uint8_t * a; const uint8_t *
                   uint32_t m, n, k; float beta; };
 static_assert(sizeof(ext_args) == 64, "our layout is 64 bytes");
 
-static const char * SOL626 = "Cijk_Alik_Bljk_F8SS_BH_Bias_SHB_HA_S_SAB_SCD_SAV_UserArgs_MT128x128x64_MI16x16x1_SN_LDSB0_AFC1_AG0_AFEM1_AFEM1_ASEM1_CLR1_CADS0_DTLA0_DTLB0_DTVA0_DTVB1_DTVSM0_DPLBn1_EPS1_ELFLR0_EMLLn1_FDSI0_GRPM1_GRVWA16_GRVWB16_GSUn1_GSUAMB_GSUC0_GSUWGMRR0_GLS0_ISA1201_IU1_K1_LDSTI0_LBSPPA256_LBSPPB0_LBSPPM0_LPA32_LPB0_LPM0_LRVW16_LWPMn1_MIAV1_MIWT4_4_MO40_MGRIPMn1_NTn1_NTA0_NTB0_NTC0_NTD0_NTM0_NEPBS0_NLCA1_NLCB2_ONLL0_PGR1_PLR1_PKA0_SGROBn1_SIA3_SS1_SU32_SUM0_SUS256_SPO0_SRVW0_SSO0_SVW4_SK0_SKFTR0_SKXCCM0_SGRO0_TIN0_TLDS1_TLDSM1_ULSGRO0_USL1_UIOFGRO0_USFGROn1_VSn1_VWA4_VWB4_WSGRA0_WSGRB0_WS32_WG32_4_1_WGM8_WGMXCC1_WGMXCCGn1";
+// hipBLASLt 100401's runtime name of logic solution 626 (index 131358; 11-29: the name TensileLite's logic file gives differs)
+static const char * SOL626 = "Cijk_Alik_Bljk_F8SS_BH_Bias_SHB_HA_S_SAB_SCD_SAV_UserArgs_MT128x128x64_MI16x16x1_SN_LDSB0_AFC1_AG0_AGGSUA0_AGNTAB0_AFEM1_AFEM1_ASEM1_BL1_BS1_CD1_1_CLR1_CLS0_CADS0_DTLA0_DTLB0_DTLM0_DTVA0_DTVB1_DTVMXSA0_DTVMXSB0_DTVSM0_DPLB0_EPS1_ELFLR0_EMLLn1_FDSI0_GRPM1_GRVWA16_GRVWB16_GSUn1_GSUAMB_GSUC0_GSUWGMRR0_GLS0_HPLR0_ISA1201_ICIW0_IU1_K1_LDSTI0_LBSPPA256_LBSPPB0_LBSPPMXSA0_LBSPPMXSB0_LBSPPM0_LPA32_LPB0_LPMXSA0_LPMXSB0_LPM0_LRVW16_LWPMn1_MIAV1_MIWT4_4_MXLIBL_MXSFNS_MO40_MGRIPM1_NTn1_NTA0_NTB0_NTC0_NTD0_NTE0_NTMXSA0_NTMXSB0_NTM0_NTWS0_NVn1_NVA0_NVB0_NVC0_NVD0_NVE0_NVMXSA0_NVMXSB0_NVM0_NVWS0_NEPBS0_NLCA1_NLCB2_ONLL0_PAP0_PGL0_PGR1_PLR1_PKA0_SGROB0_SIA3_SS1_SU32_SUM1_SUS256_SPO0_SRVW0_SSO0_SVW4_SK0_SKFTR0_SKFDPO0_SKWS0_SKXCCM0_SNLL0_SIP1_SGRO0_TDMI0_TDMIM0_TDMS0_TIN0_THn1_THA0_THB0_THC0_THD0_THE0_THMXSA0_THMXSB0_THM0_THWS0_TLDS1_TLDSM1_ULSGRO0_USL1_USLMX0_UDFMAC0_UIOFGRO0_UPLRP0_USFGROn1_USI0_VSn1_VWA4_VWB4_WSGRA0_WSGRB0_WS32_WG32_4_1_WGM8_WGMXCC1_WGMXCCGn1";
 
 // FRAG=1: the kernel under test reads A and B in the fragment layout (docs/ABI.md): rows padded to 64, per 64-row group and 64-byte
 // K block 4 KB, the 8 loads (half h, row j) 512 bytes each, lane l's 16 bytes at (4h + j) * 512 + 16 l = row 4 (l % 16) + j,
@@ -104,8 +105,10 @@ int main(int argc, char ** argv) {
     hipblasLtMatmulHeuristicResult_t res[32]; int nres = 0;
     CHECKB(hipblasLtMatmulAlgoGetHeuristic(h, desc, la, lb, lc, lc, pref, 32, res, &nres));
     if (getenv("LIST")) {
-        for (int i = 0; i < nres; ++i) printf("# candidate %2d index %6d %s\n", i, hipblaslt_ext::getIndexFromAlgo(res[i].algo),
+        for (int i = 0; i < nres; ++i) printf("# candidate %2d index %6d workspace %9zu %s%s\n", i, hipblaslt_ext::getIndexFromAlgo(res[i].algo),
+                                           res[i].workspaceSize, hipblaslt_ext::getSolutionNameFromAlgo(h, res[i].algo) == sol ? "(the requested name) " : "",
                                            hipblaslt_ext::getSolutionNameFromAlgo(h, res[i].algo).c_str());
+        if (getenv("LIST_ONLY")) return 0;
     }
     int bi = 0; bool found = false;
     const int want_idx = getenv("IDX") ? atoi(getenv("IDX")) : -1;   // a solution index instead of the name
@@ -134,7 +137,22 @@ int main(int argc, char ** argv) {
         }
         CHECKB(hipblasLtMatmul(h, desc, av, a, la, b, lb, &beta, cc ? cc : d, lc, d, lc, &res[bi].algo, ws, res[bi].workspaceSize, 0));
     };
+    // CHUNK=<rows> (a multiple of 128): the kernel under test in blocks of that many rows of A, each writing its columns of D
+    // through the row stride argument (72-byte arguments: a kernel made with tools/mkvar.py --ldd)
+    const int chunk = getenv("CHUNK") ? atoi(getenv("CHUNK")) : 0;
+    if (chunk) printf("# kernel under test in row blocks of %d (row stride argument)\n", chunk);
     auto run_ext = [&](float * d, const float * cc, float beta) {
+        if (chunk > 0) {
+            for (int m0 = 0; m0 < M; m0 += chunk) {
+                const int mc = std::min(chunk, M - m0);
+                struct { ext_args x; uint32_t ldd, pad; } x2{ {d + m0, (cc ? cc : d) + m0, ax + (size_t) m0 * K, bx, av + m0, sb,
+                                                            (uint32_t) mc, (uint32_t) N, (uint32_t) K, beta}, (uint32_t) M, 0 };
+                size_t sz = sizeof(x2);
+                void * cfg[] = { HIP_LAUNCH_PARAM_BUFFER_POINTER, &x2, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz, HIP_LAUNCH_PARAM_END };
+                CHECK(hipModuleLaunchKernel(fn, (unsigned) (((mc + 127) / 128) * ((N + 127) / 128)), 1, 1, 128, 1, 1, 0, 0, nullptr, cfg));
+            }
+            return;
+        }
         ext_args x{d, cc ? cc : d, ax, bx, av, sb, (uint32_t) M, (uint32_t) N, (uint32_t) K, beta};
         size_t sz = sizeof(x);
         void * cfg[] = { HIP_LAUNCH_PARAM_BUFFER_POINTER, &x, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz, HIP_LAUNCH_PARAM_END };

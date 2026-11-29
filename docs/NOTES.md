@@ -96,3 +96,35 @@ splits K, a different summation order). Results bit-identical, the same text. Al
 A 32K prefill's kernels: the GEMMs −3.4 % (6,926 → 6,691 ms), the weight conversions +1.8 %, all kernels −1.7 %. The first
 version of the conversions wrote row-major order into the fragment layout (16-byte stores 512 B / 4 KB apart) and was 31 % slower,
 which made the whole prefill 1.5–2.7 % slower; one wave per 512-byte piece fixed it.
+
+## Small variants of v2: no gain
+
+`tools/mkvar.py` makes variants of `build/frank_v2.s` that keep the WMMA sequence and operand bytes (bit-identical, checked with
+`build/extcheck`). Sustained, power limit 300 W, each variant as v2 / X / X / v2:
+
+| variant | gate / up 17408 × 2048 × 5248 | down 5120 × 2048 × 17536 |
+|---|---|---|
+| CU mode (the workgroup's 4 waves on one CU, one L0) | +0.11 % | −0.11 % |
+| 10 × `s_prefetch_inst_pc_rel` at the entry | −0.02 % | 0.00 % |
+| B's loads `TH_LOAD_HT` | 0.00 % | −0.09 % |
+| A's loads `TH_LOAD_RT_NT` | −0.94 % | −0.26 % |
+| A's loads `TH_LOAD_NT` or `TH_LOAD_LU` | −28.6 to −28.8 % | −22.6 to −22.8 % |
+| the wait between K steps `depctr_va_vdst(0)` → `(15)` | +0.18 % | +0.61 % |
+| the same → `(8)` | 0.00 % | +0.26 % |
+
+Where the second read of A hits does not change the energy; the other waves of a SIMD hide the drain between K steps.
+
+## The row-stride variant and row blocks
+
+`mkvar.py --ldd` takes the row stride of D and C from a 9th argument (offset 64, 72-byte arguments), so that a block of A's rows
+can write into a larger D. The reference's K start (StaggerU) depends on the workgroup's column of tiles only, so the GEMM of a
+row block sums every output element in the same order as the whole GEMM (`CHUNK=` in extcheck: bit-identical). In an LLM prefill,
+converting and multiplying the weights in row blocks of 1024 … 4096 through one small buffer (so that the block stays in the 64 MB
+Infinity Cache) made the GEMMs slower and the conversions no faster: +100 … +930 ms per 32K prompt.
+
+## hipBLASLt's choice and the same bits
+
+hipBLASLt 100401's runtime name of logic solution 626 differs from the name TensileLite's logic file gives; `extcheck` uses the
+runtime name. Solution 626 splits K at run time (`GSUn1`; `ContractionSolution::calculateAutoGSU`: min(⌊K / 64 / 3⌋,
+⌊CUs / workgroups⌋), CUs as HIP reports them, 32 here): v2 gives its bits when the split is 1. Its siblings that differ only in the
+prefetch depth, the wave tiling or the vector widths (indices 131361, 131362, 131368) sum in the same order: bit-identical too.
