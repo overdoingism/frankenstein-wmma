@@ -135,3 +135,30 @@ hipBLASLt 100401's runtime name of logic solution 626 differs from the name Tens
 runtime name. Solution 626 splits K at run time (`GSUn1`; `ContractionSolution::calculateAutoGSU`: min(⌊K / 64 / 3⌋,
 ⌊CUs / workgroups⌋), CUs as HIP reports them, 32 here): v2 gives its bits when the split is 1. Its siblings that differ only in the
 prefetch depth, the wave tiling or the vector widths (indices 131361, 131362, 131368) sum in the same order: bit-identical too.
+
+## The gate / up GEMM with the SwiGLU in the epilogue (`--glu`)
+
+`tools/mkv1.py --frag --glu` (`build/frank_v2_glu.co`): a SwiGLU FFN's gate and up weights interleaved in groups of four rows (4q,
+4q + 1: gate channels 2q, 2q + 1; 4q + 2, 4q + 3: up), one GEMM of 2F rows; each lane holds a token's four rows of a group, so the
+epilogue computes silu(gate) * up in place -- with the instruction sequence the HIP compiler emits for ggml-cuda's `op_silu`
+(x / (1 + expf(-x)) at -O3: the range-reduced exp and the correctly rounded division) -- writes the F-channel GLU output (half of D's
+address) and folds each channel's max |value| into a u32 array (atomic max of the float bits, the C argument). In an LLM prefill
+(the 64 FFN layers of Qwen3.8-27B) it is bit-identical to the two GEMMs and ggml-cuda's GLU kernel (35.7 M outputs and the channel
+maxima compared; logits identical) and +1.3 to +1.6 % faster than v2 (8K / 32K / 110K, alternating server runs): the GLU kernel
+(8 % of a 32K prefill's kernel time) and the gate / up outputs' round trip are gone.
+
+## Reading 4-bit weights in the loop: no gain
+
+`mkvar.py --ahalf` (A's loop loads 8 bytes per lane instead of 16) and `--valu N` (N independent `v_xor_b32` after each A load),
+results wrong, the time right; sustained, v2 / X / X / v2:
+
+| variant | gate / up | down |
+|---|---|---|
+| 4 VALU per A load | -2.7 % | -2.3 % |
+| 8 | -5.9 % | -6.2 % |
+| 16 | -8.7 % | -9.4 % |
+| A reads half the bytes | +5.3 % | +5.9 % |
+| half the bytes + 8 VALU | -0.5 % | -0.7 % |
+
+Half the bytes saves 5-6 %; eight of the cheapest VALU instructions per load (16 values) take it back. Decoding MXFP4 to e4m3
+(table, sign, the block exponent) takes several times that.
