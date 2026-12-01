@@ -1,6 +1,6 @@
 # frankenstein-wmma
 
-Hand-modified WMMA GEMM kernels for AMD RDNA4 (`gfx1201`), fp8 e4m3.
+Hand-modified WMMA GEMM kernels for AMD RDNA4 (`gfx1201`), fp8 e4m3 (and an int8 version).
 
 Written by Claude (AI). Status: experimental.
 
@@ -12,17 +12,21 @@ Written by Claude (AI). Status: experimental.
 | `kernels/ref626/frank626.s` | the same kernel with this repository's 64-byte argument layout (`tools/mkext.py`): the reference, bit-identical to hipBLASLt |
 | `tools/mkv1.py` → `frank_v1` | v1: the reference's main loop without LDS — A read straight into VGPRs like B, ring buffers, no barrier; bit-identical to the reference but bound by the memory pipeline (~half speed; `docs/DESIGN-v1.md`) |
 | `tools/mkv1.py --frag` → `frank_v2` | v2: v1 with A and B in the fragment layout (every load 512 consecutive bytes; `docs/ABI.md`); bit-identical, +2.4–2.9 % at the power limit; since 2026-11-29 with the wait between the two K steps of a half-block dropped (2026-12-02: no longer at a half-block's start, where the 11-29 version could give wrong sums; `docs/NOTES.md`; `--dep0` keeps every wait) |
+| `tools/mkepi.py` → `frank_v2_bf16`, `frank_v2_f16`, `frank_v2_i8_{bf16,f16,f32}` | v2 with an output epilogue: a per-token scale and a bias, output bf16 / f16 (/ f32), in the kernel; the fp8 ones bit-identical to v2 followed by a separate conversion kernel; the `i8` ones: the same main loop with int8 × int8 → int32 WMMAs (`docs/ABI.md`, "Output epilogue") |
 | `docs/ABI.md` | the operation, the argument layout and the launch |
 | `docs/NOTES.md` | measurements: what limits the GEMM on gfx1201 and where its energy goes |
 | `test/extcheck.cpp` | bit-for-bit check against hipBLASLt or another kernel; sustained-load mode |
+| `test/epicheck.cpp` | the output-epilogue kernels bit for bit against v2 + a conversion kernel, or the exact int8 sum |
 | `tools/` | `mklogic.py` + `tcl.sh` (regenerate a hipBLASLt kernel's assembly), `mkext.py` (our argument layout), `ablate.py` (energy ablation variants), `build.sh` |
 
 ## Build and check
 
 ```bash
-tools/build.sh                                            # build/frank626.co, frank_v1.co, frank_v2.co, extcheck
+tools/build.sh                                            # build/frank626.co, frank_v1.co, frank_v2*.co, extcheck, epicheck
 IDX=131358 build/extcheck build/frank626.co               # the reference against hipBLASLt (gate / up shape)
 REFCO=build/frank626.co build/extcheck build/frank_v1.co 5120 2048 17536
+build/epicheck build/frank_v2_bf16.co frank_fp8_gemm_bf16 28672 10792 5376   # against build/frank_v2.co + a conversion kernel
+build/epicheck build/frank_v2_i8_f16.co frank_i8_gemm_f16 5120 12000 5120      # against the exact int8 sum
 ```
 
 `ROCM_PATH` points at a ROCm with clang for `gfx1201` and hipBLASLt; regenerating a kernel with `tools/tcl.sh` also needs

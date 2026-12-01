@@ -171,3 +171,35 @@ results wrong, the time right; sustained, v2 / X / X / v2:
 
 Half the bytes saves 5-6 %; eight of the cheapest VALU instructions per load (16 values) take it back. Decoding MXFP4 to e4m3
 (table, sign, the block exponent) takes several times that.
+
+## The output epilogue and the int8 version (2026-12-02)
+
+Requested for an fp8 `Linear` in a diffusion model (`docs/ABI.md`, "Output epilogue"): before, `frank_v2` (f32 out) and a separate
+kernel `out = T(d · s_tok[n] + bias[m])`. All five kernels bit-identical to their references at the request's four shapes and at
+the edge shapes of `test/epimatrix.sh` (including NaN and inf inputs). Microbenchmark (one GEMM repeated, `build/epicheck` with
+`REPS=10 ROUNDS=6`, alternating in one process, random fp8 codes; GPU to itself):
+
+| N × K → M | fp8 → bf16 in the kernel | `frank_v2` + conversion | saved | vs `frank_v2` alone |
+|---|---|---|---|---|
+| 10792 × 5376 → 28672 | 14.28 ms | 14.50 + 3.26 = 17.76 ms | 3.48 ms (−19.6 %) | −1.5 % |
+| 10792 × 5376 → 21504 | 10.81 ms | 10.92 + 2.50 = 13.43 ms | 2.62 ms (−19.5 %) | −1.1 % |
+| 12000 × 5120 → 13824 | 7.44 ms | 7.46 + 1.85 = 9.30 ms | 1.87 ms (−20.1 %) | −0.2 % |
+| 12000 × 5120 → 5120 | 2.67 ms | 2.64 + 0.75 = 3.39 ms | 0.71 ms (−21.0 %) | +1.3 % |
+
+f16 output: 14.14 / 10.72 / 7.39 / 2.63 ms (−3.4 … −0.8 % against `frank_v2` alone). Writing 2 bytes instead of 4 per value is
+what makes the kernel about as fast as `frank_v2` despite the epilogue's extra work. The bf16 rounding with a NaN test per value
+(the HIP compiler's sequence) costs a VCC wait per value; testing the 4 values of a store into 4 SGPRs with one wait (same
+operations, same bits) is 0.4–0.6 % faster in the whole GEMM (fp8 and int8, M 5120 and 28672, processes alternated v b b v twice)
+and is what `mkepi.py` emits (the numbers above are the first order).
+
+int8 (`v_wmma_i32_16x16x16_iu8`, same main loop) against fp8, bf16 output, separate processes A B B A:
+
+| N × K → M | random codes (int8 −127..127, fp8 exponent 4..10) | quantized N(0, 1) (int8 \|x\| = 4 → 127, fp8 \|x\| = 4 → 448) |
+|---|---|---|
+| 10792 × 5376 → 28672 | int8 −1.9 % | int8 +0.8 % |
+| 10792 × 5376 → 21504 | −1.4 % | +1.6 % |
+| 12000 × 5120 → 13824 | −2.0 % | +0.7 % |
+| 12000 × 5120 → 5120 | −2.0 % | +0.4 % |
+
+The same speed within ±2 %, the sign set by the data: the WMMA's energy follows its operand bits (see above), so real weights and
+activations decide which is faster.

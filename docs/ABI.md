@@ -69,3 +69,45 @@ v2 reads `A` and `B` in a permuted layout instead of row-major (`D`, `C`, the ot
   `16·l`: row `64g + 4·(l % 16) + j`, K bytes `64b + 32h + 16·(l / 16)` .. +15.
 
 `test/extcheck.cpp` (`to_frag`) builds it from row-major data; with `FRAG=1` the kernel under test gets the permuted copies.
+
+## Output epilogue (`frank_v2_bf16`, `frank_v2_f16`, `frank_v2_i8_*`; added 2026-12-02)
+
+v2 with an epilogue that writes the final tensor (`tools/mkepi.py`; requested for an fp8 / int8 `Linear` in a diffusion model,
+where a separate kernel did the last step):
+
+```
+out[n][m] = round_T( fma( d[n][m], s_tok[n], bias[m] ) )
+  fp8  (frank_fp8_gemm_T): d = alpha_vec[m] * sum_k A[m][k] B[n][k]  (+ 0)       A, B fp8 e4m3, f32 accumulation as v2
+  int8 (frank_i8_gemm_T):  d = alpha_vec[m] * float(sum_k A[m][k] B[n][k])        A, B signed int8, exact int32 accumulation
+```
+
+- `T` = `bf16`, `f16` or `f32` (`f32` for the int8 kernels only); one kernel per code object, symbol as above
+  (`frank_v2_bf16.co` → `frank_fp8_gemm_bf16`, `frank_v2_i8_f32.co` → `frank_i8_gemm_f32`, …).
+- `A`, `B`, the fragment layout, `K % 64 == 0`, the padding of `A` and the `B` buffer to 64 rows and the launch: as v2.
+  The int8 kernels use v2's main loop with `v_wmma_i32_16x16x16_iu8` (signed × signed); the operand bytes per lane are the same as
+  fp8's, so the fragment layout is the same. Values -127..127 (|sum| ≤ 127² K fits int32 for K up to ~133,000).
+- `out`: `T`, `N` rows of `M` values, dense (row stride `M`); only the first `N` rows are written. `M % 4 == 0`;
+  `128 · M · sizeof(T) < 2^31`.
+- `s_tok`: f32 per token (`N` values); null: every token takes the f32 argument `scale`.
+- `bias`: `M` values of type `T` (bf16 / f16 / f32); null: +0.
+- Rounding: `float(sum)` to nearest even (above 2^24 in magnitude it rounds); `alpha_vec[m] · x` one f32 rounding; then
+  - `bf16`: `fma` in f32 (one rounding), then to bf16 nearest even, a NaN quieted — `__float2bfloat16(__builtin_fmaf(d, s, b))`;
+  - `f16`: the exact `d · s + b` rounded once to f16 (`v_fma_mixlo_f16` / `v_fma_mixhi_f16` with f32 sources) — what the HIP
+    compiler emits for `__float2half_rn(__builtin_fmaf(d, s, b))`;
+  - `f32`: `fmaf(d, s, b)`.
+- The fp8 kernels' `d` is exactly the f32 value `frank_v2` writes with `scale_b` = 1 (including its `+ 0`, which turns a −0 into
+  +0), so `frank_v2` followed by the conversion above gives the same bits (`test/epicheck.cpp` checks both kernels this way, and
+  the int8 kernels against the exact integer sum and the definition).
+
+| offset | type | name |
+|---|---|---|
+| 0 | `T *` | `out` |
+| 8 | `const T *` | `bias` (or null) |
+| 16 | `const uint8_t *` / `const int8_t *` | `A` (fragment layout) |
+| 24 | `const uint8_t *` / `const int8_t *` | `B` (fragment layout) |
+| 32 | `const float *` | `alpha_vec` |
+| 40 | `const float *` | `s_tok` (or null) |
+| 48 | `uint32_t` | `M` |
+| 52 | `uint32_t` | `N` |
+| 56 | `uint32_t` | `K` |
+| 60 | `float` | `scale` (the token scale when `s_tok` is null) |

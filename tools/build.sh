@@ -4,7 +4,10 @@
 #   build/frank_v1.co  v1: the reference's main loop without LDS (tools/mkv1.py)
 #   build/frank_v2.co  v2: v1 with A and B in the fragment layout (tools/mkv1.py --frag; docs/ABI.md)
 #   build/frank_v2_glu.co  v2 for a SwiGLU's gate / up weights interleaved, the GLU and its channel amax in the epilogue (--glu)
+#   build/frank_v2_{bf16,f16}.co, build/frank_v2_i8_{bf16,f16,f32}.co  v2 (fp8) and its iu8 version with the output epilogue: a
+#                      per-token scale, a bias, output bf16 / f16 / f32 (tools/mkepi.py; docs/ABI.md, "Output epilogue")
 #   build/extcheck     bit-for-bit comparison against hipBLASLt or another code object; sustained-load mode for power probes
+#   build/epicheck     the output-epilogue kernels bit for bit against frank_v2 + a conversion kernel / the exact int8 sum
 # ROCM_PATH: a ROCm with clang for gfx1201 and hipBLASLt (default: the ROCm 10 wheel used here).  Written by Claude (AI), 2026-11-28.
 set -e
 cd "$(dirname "$0")/.."
@@ -19,5 +22,8 @@ python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2.s --frag
 asm build/frank_v2.s frank_v2
 python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2_glu.s --frag --glu
 asm build/frank_v2_glu.s frank_v2_glu
+for t in bf16 f16; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_$t.s --out=$t; asm build/frank_v2_$t.s frank_v2_$t; done
+for t in bf16 f16 f32; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_i8_$t.s --out=$t --i8; asm build/frank_v2_i8_$t.s frank_v2_i8_$t; done
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/extcheck.cpp -lhipblaslt -o build/extcheck
-ls -l build/*.co build/extcheck
+$ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/epicheck.cpp -o build/epicheck
+ls -l build/frank626.co build/frank_v1.co build/frank_v2*.co build/extcheck build/epicheck
