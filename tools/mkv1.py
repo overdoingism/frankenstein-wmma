@@ -32,11 +32,16 @@
 # channel's max |value| into the u32 array at the C argument (atomic max of the float bits).  Bit-identical to the two GEMMs and
 # ggml-cuda's GLU kernel.  M % 128 == 0 (F % 64 == 0); any N (a partial last token tile: its stores beyond N are dropped by the
 # buffer's size, its values left out of the channel amax); beta 0.
-# v2 also relaxes the wait between two K steps (added 2026-11-29): s_wait_alu depctr_va_vdst(0) before a WMMA that reads the
-# accumulators of the step before becomes depctr_va_vdst(15), so the next step's WMMA j waits for the step before's WMMA j only
-# (WMMAs of one pipeline complete in order; the dependent latency is 8 cycles, test/wmmalat.cpp, the next step's WMMA j comes 15
-# WMMAs later).  Same instructions and order, bit-identical; +0.2-0.3 % in a real prefill (docs/NOTES.md).  --dep0 keeps the
-# wait for all 16 (v2 as first written).
+# v2 also drops the wait between the two K steps of one half-block (added 2026-11-29, corrected 2026-12-02): there
+# s_wait_alu depctr_va_vdst(0) before the WMMAs that read the accumulators of the step before becomes depctr_va_vdst(15), which
+# is no wait at all (15 is the field's no-wait value).  That is safe because in the kernel's expert scheduling mode (SCHED_MODE
+# DEP_MODE 2) the hardware still stalls a WMMA whose C operand an earlier WMMA is writing.  What the hardware does NOT check in
+# that mode is a load overwriting a VGPR that an unfinished WMMA reads as A or B: the wait before a half-block's WMMAs is what keeps
+# that half's loads (into the ring slot the half before read) from overwriting operands still in use, so those 6 waits stay
+# depctr_va_vdst(0).  The 2026-11-29 version relaxed them too (18 waits): occasional wrong sums in a real prefill, timing-dependent
+# (a small M with few waves per SIMD showed it; a lone kernel, as in test/extcheck.cpp, did not); 14, 12 or 8 there were not
+# enough either.  Same instructions and order, bit-identical; the 11-29 measurement of the 18 relaxed waits was +0.2-0.3 % in a
+# real prefill (docs/NOTES.md).  --dep0 keeps every wait (v2 as first written).
 import re, sys
 args = [x for x in sys.argv[1:] if not x.startswith("--")]
 opts = {x for x in sys.argv[1:] if x.startswith("--")}
@@ -169,19 +174,27 @@ if FRAG:
     for size in ("SizeI", "SizeJ"):
         k = new.index(f"s_sub_u32 s16, s[sgpr{size}], 1")
         new[k:k + 1] = [f"s_add_u32 s16, s[sgpr{size}], 63", "s_and_b32 s16, s16, 0xffffffc0", "s_sub_u32 s16, s16, 1"]
-# ---- v2: the wait between two K steps for the oldest WMMA only (see the header; --dep0 keeps the full wait)
+# ---- v2: no wait between the two K steps of one half-block (see the header; --dep0 keeps every wait).  Only where the next
+# instruction is the WMMA itself: a wait followed by a load wait starts a half-block, whose loads overwrite the slot the half before
+# read -- that wait stays depctr_va_vdst(0) (6 of them).
 if FRAG and "--dep0" not in opts:
-    def next_instr(j):   # the next instruction (skips comments, blank lines and load waits)
+    def next_instr(j):   # the next instruction (skips comments and blank lines)
         while j < len(new):
             t = new[j].strip()
-            if t and not t.startswith("//") and not t.startswith("s_wait_loadcnt"): return t
+            if t and not t.startswith("//"): return t
             j += 1
         return ""
-    n_dep = 0
+    n_dep = n_kept = 0
     for i, l in enumerate(new):
-        if l.strip().startswith("s_wait_alu depctr_va_vdst(0)") and next_instr(i + 1).startswith("v_wmma"):
+        if not l.strip().startswith("s_wait_alu depctr_va_vdst(0)"): continue
+        t = next_instr(i + 1)
+        if t.startswith("v_wmma"):
             new[i] = l.replace("depctr_va_vdst(0)", "depctr_va_vdst(15)"); n_dep += 1
-    assert n_dep == 18, n_dep
+        elif t.startswith("s_wait_loadcnt"):
+            j = i + 1   # a half-block boundary: kept if a WMMA follows its load wait
+            while j < len(new) and (not new[j].strip() or new[j].strip().startswith(("//", "s_wait_loadcnt"))): j += 1
+            n_kept += j < len(new) and new[j].strip().startswith("v_wmma")
+    assert (n_dep, n_kept) == (12, 6), (n_dep, n_kept)
 # ---- --glu (v2 only): the gate / up GEMM with the SwiGLU and its channel amax in the epilogue (see the header)
 if "--glu" in opts:
     assert FRAG, "--glu needs --frag"

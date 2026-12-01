@@ -114,12 +114,21 @@ which made the whole prefill 1.5–2.7 % slower; one wave per 512-byte piece fix
 
 Where the second read of A hits does not change the energy; the other waves of a SIMD hide the drain between K steps.
 
-The wait `(15)` is part of v2 since 2026-11-29 (`tools/mkv1.py --frag`; `--dep0` gives v2 as first written; the code object is
-byte-identical to the variant measured here). Safe by a wide margin: a chain of dependent WMMAs on one accumulator takes 8 cycles
-per WMMA, the issue interval (`test/wmmalat.cpp`), and the next K step's WMMA j comes 15 WMMAs after the step before's. Checked
-bit for bit against hipBLASLt (`extcheck`, 168 comparisons) and in a real prefill (177 checks). In the LLM prefill below, 16
-alternating server runs against v2 with the full wait: +0.31 % ± 0.24 (8K), +0.22 % ± 0.32 (32K), +0.22 % ± 0.09 (110K), the
-same text.
+The wait `(15)` was part of v2 from 2026-11-29 to 2026-12-02 at all 18 K-step boundaries (`tools/mkv1.py --frag`; `--dep0` gives
+v2 as first written). The reasoning then was the accumulator chain: a chain of dependent WMMAs on one accumulator takes 8 cycles
+per WMMA, the issue interval (`test/wmmalat.cpp`), and the next K step's WMMA j comes 15 WMMAs after the step before's. It passed
+`extcheck` (168 comparisons) and a real prefill's first-call checks (177), and in the LLM prefill below, 16 alternating server
+runs against v2 with the full wait gave +0.31 % ± 0.24 (8K), +0.22 % ± 0.32 (32K), +0.22 % ± 0.09 (110K), the same text.
+
+**Corrected 2026-12-02.** `(15)` is the field's no-wait value, and the accumulators were never the issue: in the kernel's expert
+scheduling mode the hardware still stalls a WMMA whose C operand an earlier WMMA writes, but it does not check a load that
+overwrites a VGPR an unfinished WMMA reads as A or B. Six of the 18 waits start a half-block whose loads go into the ring slot the
+half before read; without them a load could overwrite operands still in use. In a real prefill this showed as occasional,
+timing-dependent wrong sums -- the same request on the same cells gave another text -- on a model whose 512-row weights put few
+waves on each SIMD (Qwen3.6-35B-A3B's K and V projections); a lone kernel (`extcheck`, also with LDS and VGPRs poisoned first)
+never showed it, and `(14)`, `(12)` or `(8)` at those six were not enough. v2 now keeps those six at `(0)` and drops only the 12
+waits between the two K steps of one half-block; that version gave the same text every time in the same test. Its speed against
+the full wait is not measured yet (the figures above are for all 18).
 
 ## The row-stride variant and row blocks
 
