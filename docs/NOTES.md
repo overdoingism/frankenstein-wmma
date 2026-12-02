@@ -203,3 +203,20 @@ int8 (`v_wmma_i32_16x16x16_iu8`, same main loop) against fp8, bf16 output, separ
 
 The same speed within ±2 %, the sign set by the data: the WMMA's energy follows its operand bits (see above), so real weights and
 activations decide which is faster.
+
+## The fused int8 kernels: residual add and SwiGLU in the epilogue (2026-12-02)
+
+`frank_v2_i8_addc` (`out = fma(d, s_tok, +0) + C`) and `frank_v2_i8_glu` (gate / up interleaved, `silu(gate) · up`), for an int8
+prefill path in llama.cpp (the shapes of a 27B model below). Both bit-identical to `frank_i8_gemm_f32` followed by an add / GLU
+kernel: `test/epimatrix.sh`'s edge shapes (50 runs: C in place, null token scales, NaN / inf) and the shapes below at N = 2048 and
+1000. Microbenchmark (`build/epicheck` with `REPS=20 ROUNDS=4 DATA=gauss`, against `frank_i8_gemm_f32` + the add / GLU kernel of
+`test/epicheck.cpp`; information only: the GPU also held an idle llama-server):
+
+| N × K → M | fused | f32 kernel + add / GLU kernel |
+|---|---|---|
+| 2048 × 6144 → 5120, + C | 0.494 ms | 0.500 + 0.162 = 0.662 ms (−25 %) |
+| 2048 × 17408 → 5120, + C | 1.458 ms | 1.465 + 0.158 = 1.622 ms (−10 %) |
+| 2048 × 5120 → 2 × 17408, GLU | 3.210 ms | 3.019 + 0.707 = 3.725 ms (−14 %) |
+
+The add kernel reads C two batches of four stores ahead, so its loads overlap the stores; the GLU's silu costs about 0.19 ms over
+the plain f32 epilogue at this shape, less than the separate kernel's pass over twice the output.
