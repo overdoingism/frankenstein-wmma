@@ -10,6 +10,13 @@
 // with both signs, some bias values +-0.  NULLTOK=1: ScaleTok null (every token takes the scale at offset 60, here 0.75);
 // NULLBIAS=1: bias null.  REPS=n: also times the kernel n times (and, for fp8, frank_v2 + the conversion kernel) -- a
 // microbenchmark, information only.
+// The fused kernels (added 2026-12-02), i8 only:
+//   *_f32_addc: out = fma(d, s_tok[n], +0) + C[n][m], C at offset 8 (random f32; INPLACE=1: C is the output buffer itself);
+//     reference: the f32 value as above, then an ADD kernel;
+//   *_glu: rows 4q + j gate / 4q + 2 + j up (j = 0, 1), out[n][2q + j] = silu(y[n][4q + j]) * y[n][4q + 2 + j], y = fma(d, s_tok[n],
+//     +0); reference: y as above, then a GLU kernel with ggml-cuda's op_silu (x / (1 + expf(-x))) -- only the GPU reference is bit
+//     for bit (the CPU check of _glu allows 1e-5 relative: the CPU's expf is not the GPU's).
+//   REPS also times the unfused pair: frank_i8_gemm_f32 (REFCO, default build/frank_v2_i8_f32.co) + the ADD / GLU kernel.
 // build: hipcc -O2 -std=c++17 --offload-arch=gfx1201 epicheck.cpp -o epicheck
 // usage: epicheck CO KERNEL [M N K]                                          (written by Claude (AI), 2026-12-02)
 #include <hip/hip_runtime.h>
@@ -57,6 +64,20 @@ extern "C" __global__ void conv_f32(const float * __restrict__ D, const float * 
     if (i >= (size_t) M * N) return;
     const int n = i / M, m = i % M;
     out[i] = __builtin_fmaf(D[i], s ? s[n] : s0, bias ? bias[m] : 0.f);
+}
+// --addc's reference: the f32 product plus C (one rounding, as ggml-cuda's ADD after the GEMM); --glu's: ggml-cuda's SwiGLU
+extern "C" __global__ void add_ref(float * __restrict__ y, const float * __restrict__ c, size_t n) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] = y[i] + c[i];
+}
+__device__ __forceinline__ float op_silu(float x) { return x / (1.0f + expf(-x)); }
+extern "C" __global__ void glu_ref(const float * __restrict__ y, float * __restrict__ out, int M, int N) {
+    const size_t i = (size_t) blockIdx.x * blockDim.x + threadIdx.x;
+    const int F = M / 2;
+    if (i >= (size_t) N * F) return;
+    const int n = i / F, c = i % F, q = c / 2, j = c % 2;
+    const float v = op_silu(y[(size_t) n * M + 4 * q + j]) * y[(size_t) n * M + 4 * q + 2 + j];
+    out[i] = v;
 }
 // the i8 reference d = alpha[m] * float(sum_k A[m][k] B[n][k]) from row-major int8 (exact int32 sum, any order)
 extern "C" __global__ void ref_i8(const int8_t * __restrict__ A, const int8_t * __restrict__ B, const float * __restrict__ alpha,
@@ -146,10 +167,15 @@ int main(int argc, char ** argv) {
     if (argc < 3) { fprintf(stderr, "usage: epicheck CO KERNEL [M N K]\n"); return 2; }
     const std::string kname = argv[2];
     const bool i8 = kname.find("_i8_") != std::string::npos;
-    const std::string T = kname.substr(kname.rfind('_') + 1);
+    auto ends = [&](const char * x) { const size_t n = strlen(x); return kname.size() >= n && kname.compare(kname.size() - n, n, x) == 0; };
+    const bool addc = ends("_addc"), glu = ends("_glu");
+    const std::string T = addc || glu ? "f32" : kname.substr(kname.rfind('_') + 1);
     const int elt = T == "f32" ? 4 : 2;
+    if ((addc || glu) && !i8) { fprintf(stderr, "the fused kernels: i8 only\n"); return 2; }
+    const bool inplace = addc && getenv("INPLACE") && atoi(getenv("INPLACE"));
     const int M = argc > 5 ? atoi(argv[3]) : 1024, N = argc > 5 ? atoi(argv[4]) : 1000, K = argc > 5 ? atoi(argv[5]) : 1024;
-    const bool null_tok = getenv("NULLTOK") && atoi(getenv("NULLTOK")), null_bias = getenv("NULLBIAS") && atoi(getenv("NULLBIAS"));
+    const bool null_tok = getenv("NULLTOK") && atoi(getenv("NULLTOK")), null_bias = addc || glu || (getenv("NULLBIAS") && atoi(getenv("NULLBIAS")));
+    const int MO = glu ? M / 2 : M;   // the output's row length
     const int reps = getenv("REPS") ? atoi(getenv("REPS")) : 0;
     const int sample = getenv("SAMPLE") ? atoi(getenv("SAMPLE")) : 20000;
     if (K % 64 || M % 4) { fprintf(stderr, "K %% 64 == 0 and M %% 4 == 0\n"); return 2; }
@@ -181,22 +207,27 @@ int main(int argc, char ** argv) {
         if (T == "bf16") { hbias16[m] = bf16_rne(hbias_f[m]); hbias_f[m] = bf16_to_f(hbias16[m]); }
         if (T == "f16") { hbias16[m] = hbias_f[m] == 0 ? (std::signbit(hbias_f[m]) ? 0x8000 : 0) : f16_fma_once(hbias_f[m], 1.f, 0.f); hbias_f[m] = f16_to_f(hbias16[m]); }
     }
+    std::vector<float> hc(addc ? (size_t) N * M : 0);   // --addc's C: random, both signs, some +-0
+    { std::uniform_real_distribution<float> uc(-8.f, 8.f); for (auto & v : hc) v = (rng() % 32 == 0) ? ((rng() & 1) ? -0.f : 0.f) : uc(rng); }
     const std::vector<uint8_t> fa = to_frag(ha, M, K), fb = to_frag(hb, N, K);
-    uint8_t *a, *b, *ar, *br; float *al, *sv, *bf32, *dref; void *b16, *out, *outr;
+    uint8_t *a, *b, *ar, *br; float *al, *sv, *bf32, *dref, *cdev = nullptr, *ytmp = nullptr; void *b16, *out, *outr;
     CHECK(hipMalloc(&a, fa.size())); CHECK(hipMalloc(&b, fb.size()));
     CHECK(hipMalloc(&al, M * 4)); CHECK(hipMalloc(&sv, N * 4)); CHECK(hipMalloc(&bf32, M * 4)); CHECK(hipMalloc(&b16, M * 2));
     CHECK(hipMalloc(&dref, (size_t) N * M * 4)); CHECK(hipMalloc(&out, (size_t) N * M * elt)); CHECK(hipMalloc(&outr, (size_t) N * M * elt));
+    if (addc) { CHECK(hipMalloc(&cdev, (size_t) N * M * 4)); CHECK(hipMemcpy(cdev, hc.data(), (size_t) N * M * 4, hipMemcpyHostToDevice)); }
+    if (glu) CHECK(hipMalloc(&ytmp, (size_t) N * M * 4));
     CHECK(hipMemcpy(a, fa.data(), fa.size(), hipMemcpyHostToDevice)); CHECK(hipMemcpy(b, fb.data(), fb.size(), hipMemcpyHostToDevice));
     CHECK(hipMemcpy(al, hal.data(), M * 4, hipMemcpyHostToDevice)); CHECK(hipMemcpy(sv, hs.data(), N * 4, hipMemcpyHostToDevice));
     CHECK(hipMemcpy(bf32, hbias_f.data(), M * 4, hipMemcpyHostToDevice)); CHECK(hipMemcpy(b16, hbias16.data(), M * 2, hipMemcpyHostToDevice));
     CHECK(hipMemset(out, 0x5a, (size_t) N * M * elt)); CHECK(hipMemset(outr, 0xa5, (size_t) N * M * elt));
-    const void * bias_dev = null_bias ? nullptr : (T == "f32" ? (const void *) bf32 : (const void *) b16);
+    const void * bias_dev = addc ? (inplace ? out : (const void *) cdev) : null_bias ? nullptr : (T == "f32" ? (const void *) bf32 : (const void *) b16);
     const float * tok_dev = null_tok ? nullptr : sv;
 
     hipModule_t mod; hipFunction_t fn;
     CHECK(hipModuleLoad(&mod, argv[1])); CHECK(hipModuleGetFunction(&fn, mod, kname.c_str()));
     const unsigned grid = (unsigned) (((M + 127) / 128) * ((N + 127) / 128));
     auto run = [&]() {
+        if (inplace) CHECK(hipMemcpyAsync(out, cdev, (size_t) N * M * 4, hipMemcpyDeviceToDevice, 0));   // C, overwritten in place
         epi_args x{out, bias_dev, a, b, al, tok_dev, (uint32_t) M, (uint32_t) N, (uint32_t) K, s0};
         size_t sz = sizeof(x);
         void * cfg[] = { HIP_LAUNCH_PARAM_BUFFER_POINTER, &x, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz, HIP_LAUNCH_PARAM_END };
@@ -218,7 +249,33 @@ int main(int argc, char ** argv) {
         const size_t tot = (size_t) N * M; const unsigned g = (unsigned) ((tot + 255) / 256);
         if (T == "bf16") hipLaunchKernelGGL(conv_bf16, dim3(g), dim3(256), 0, 0, dref, tok_dev, (const __hip_bfloat16 *) bias_dev, (__hip_bfloat16 *) outr, M, N, s0);
         if (T == "f16") hipLaunchKernelGGL(conv_f16, dim3(g), dim3(256), 0, 0, dref, tok_dev, (const __half *) bias_dev, (__half *) outr, M, N, s0);
-        if (T == "f32") hipLaunchKernelGGL(conv_f32, dim3(g), dim3(256), 0, 0, dref, tok_dev, (const float *) bias_dev, (float *) outr, M, N, s0);
+        if (T == "f32" && !addc && !glu) hipLaunchKernelGGL(conv_f32, dim3(g), dim3(256), 0, 0, dref, tok_dev, (const float *) bias_dev, (float *) outr, M, N, s0);
+        if (addc) {
+            hipLaunchKernelGGL(conv_f32, dim3(g), dim3(256), 0, 0, dref, tok_dev, (const float *) nullptr, (float *) outr, M, N, s0);
+            hipLaunchKernelGGL(add_ref, dim3(g), dim3(256), 0, 0, (float *) outr, (const float *) cdev, tot);
+        }
+        if (glu) {
+            hipLaunchKernelGGL(conv_f32, dim3(g), dim3(256), 0, 0, dref, tok_dev, (const float *) nullptr, ytmp, M, N, s0);
+            hipLaunchKernelGGL(glu_ref, dim3((unsigned) ((tot / 2 + 255) / 256)), dim3(256), 0, 0, (const float *) ytmp, (float *) outr, M, N);
+        }
+    };
+    // REPS, the fused kernels: the unfused pair -- frank_i8_gemm_f32 (REFCO) into ytmp / outr, then the ADD / GLU kernel
+    hipFunction_t ufn = nullptr;
+    if ((addc || glu) && (getenv("REPS") && atoi(getenv("REPS")) > 0)) {
+        hipModule_t umod; const char * uco = getenv("REFCO") ? getenv("REFCO") : "build/frank_v2_i8_f32.co";
+        CHECK(hipModuleLoad(&umod, uco)); CHECK(hipModuleGetFunction(&ufn, umod, "frank_i8_gemm_f32"));
+        if (!ytmp) CHECK(hipMalloc(&ytmp, (size_t) N * M * 4));
+    }
+    auto run_unfused_gemm = [&]() {
+        epi_args x{ytmp, nullptr, a, b, al, tok_dev, (uint32_t) M, (uint32_t) N, (uint32_t) K, s0};
+        size_t sz = sizeof(x);
+        void * cfg[] = { HIP_LAUNCH_PARAM_BUFFER_POINTER, &x, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz, HIP_LAUNCH_PARAM_END };
+        CHECK(hipModuleLaunchKernel(ufn, grid, 1, 1, 128, 1, 1, 0, 0, nullptr, cfg));
+    };
+    auto run_unfused_op = [&]() {
+        const size_t tot = (size_t) N * M; const unsigned g = (unsigned) ((tot + 255) / 256);
+        if (addc) hipLaunchKernelGGL(add_ref, dim3(g), dim3(256), 0, 0, ytmp, (const float *) cdev, tot);
+        else hipLaunchKernelGGL(glu_ref, dim3((unsigned) ((tot / 2 + 255) / 256)), dim3(256), 0, 0, (const float *) ytmp, (float *) outr, M, N);
     };
     if (!i8) {
         hipModule_t rmod; const char * rco = getenv("REFCO") ? getenv("REFCO") : "build/frank_v2.co";
@@ -232,32 +289,57 @@ int main(int argc, char ** argv) {
     int rc = 0;
     if (!nocheck) {
     run(); run_ref_d(); run_conv(); CHECK(hipDeviceSynchronize());
-    std::vector<uint8_t> ho((size_t) N * M * elt), hr((size_t) N * M * elt);
+    std::vector<uint8_t> ho((size_t) N * MO * elt), hr((size_t) N * MO * elt);
     CHECK(hipMemcpy(ho.data(), out, ho.size(), hipMemcpyDeviceToHost)); CHECK(hipMemcpy(hr.data(), outr, hr.size(), hipMemcpyDeviceToHost));
     size_t bad = 0;
-    for (size_t i = 0; i < (size_t) N * M; ++i) {
+    for (size_t i = 0; i < (size_t) N * MO; ++i) {
         if (memcmp(&ho[i * elt], &hr[i * elt], elt)) {
             if (bad < 5) {
                 uint32_t x = 0, y = 0; memcpy(&x, &ho[i * elt], elt); memcpy(&y, &hr[i * elt], elt);
-                printf("  mismatch n %zu m %zu: kernel 0x%x reference 0x%x\n", i / M, i % M, x, y);
+                printf("  mismatch n %zu m %zu: kernel 0x%x reference 0x%x\n", i / MO, i % MO, x, y);
             }
             ++bad;
         }
     }
-    printf("%s M %d N %d K %d%s%s: %zu / %zu elements differ from %s\n", kname.c_str(), M, N, K, null_tok ? " ScaleTok null" : "",
-           null_bias ? " bias null" : "", bad, (size_t) N * M, i8 ? "the exact int sum + the conversion kernel" : "frank_v2 (scale_b 1) + the conversion kernel");
+    printf("%s M %d N %d K %d%s%s%s: %zu / %zu elements differ from %s\n", kname.c_str(), M, N, K, null_tok ? " ScaleTok null" : "",
+           null_bias && !addc && !glu ? " bias null" : "", inplace ? " in place" : "", bad, (size_t) N * MO,
+           addc ? "the exact int sum + the conversion kernel + an ADD kernel" : glu ? "the exact int sum + the conversion kernel + a GLU kernel" :
+           i8 ? "the exact int sum + the conversion kernel" : "frank_v2 (scale_b 1) + the conversion kernel");
     rc = bad ? 1 : 0;
     if (i8 && sample > 0) {   // CPU, from the definition
         size_t cbad = 0;
         std::mt19937 r2(99);
         for (int t = 0; t < sample; ++t) {
-            const int n = t < 64 ? (N - 1 - t % std::min(N, 8)) : (int) (r2() % N), m = t < 64 ? (M - 1 - t / 8 % std::min(M, 8)) : (int) (r2() % M);
-            int64_t acc = 0;
-            for (int k = 0; k < K; ++k) acc += (int) (int8_t) ha[(size_t) m * K + k] * (int) (int8_t) hb[(size_t) n * K + k];
-            const float f = (float) (int32_t) acc;
-            const float d = hal[m] * f;   // one multiply (nothing to contract)
+            const int n = t < 64 ? (N - 1 - t % std::min(N, 8)) : (int) (r2() % N), m = t < 64 ? (MO - 1 - t / 8 % std::min(MO, 8)) : (int) (r2() % MO);
             const float s = null_tok ? s0 : hs[n], bb = null_bias ? 0.f : hbias_f[m];
+            auto yv = [&](const int r) {   // the f32 product of row r
+                int64_t acc = 0;
+                for (int k = 0; k < K; ++k) acc += (int) (int8_t) ha[(size_t) r * K + k] * (int) (int8_t) hb[(size_t) n * K + k];
+                const float d = hal[r] * (float) (int32_t) acc;   // one multiply (nothing to contract)
+                return std::fmaf(d, s, 0.f);
+            };
             uint32_t want = 0, got = 0;
+            if (glu) {   // the CPU's expf: 1e-5 relative
+                const int q = m / 2, j = m % 2;
+                const float g = yv(4 * q + j), u = yv(4 * q + 2 + j);
+                const double w = (double) g / (1.0 + std::exp(-(double) g)) * u;
+                float gotf; memcpy(&gotf, &ho[((size_t) n * MO + m) * 4], 4);
+                if (!((double) gotf == w || std::fabs(gotf - w) <= 1e-5 * std::fabs(w) + 1e-30) && !(std::isnan(gotf) && std::isnan(w))) {   // == : the same inf
+                    if (cbad < 5) printf("  CPU mismatch n %d c %d: kernel %.9g definition %.9g\n", n, m, gotf, w);
+                    ++cbad;
+                }
+                continue;
+            }
+            const float d = hal[m] * (float) (int32_t) [&] { int64_t acc = 0;
+                for (int k = 0; k < K; ++k) acc += (int) (int8_t) ha[(size_t) m * K + k] * (int) (int8_t) hb[(size_t) n * K + k];
+                return acc; }();
+            if (addc) {
+                const float y = std::fmaf(d, s, 0.f);
+                want = fbits(y + hc[(size_t) n * M + m]);
+                memcpy(&got, &ho[((size_t) n * M + m) * 4], 4);
+                if (got != want && !(std::isnan(bitsf(got)) && std::isnan(bitsf(want)))) { if (cbad < 5) printf("  CPU mismatch n %d m %d: kernel 0x%x definition 0x%x\n", n, m, got, want); ++cbad; }
+                continue;
+            }
             if (T == "bf16") want = bf16_rne(std::fmaf(d, s, bb));
             if (T == "f16") want = f16_fma_once(d, s, bb);
             if (T == "f32") want = fbits(std::fmaf(d, s, bb));
@@ -268,7 +350,7 @@ int main(int argc, char ** argv) {
             // NaN payloads: the CPU's and the GPU's NaN rules differ (the GPU reference compares bits)
             if (got != want && !both_nan) { if (cbad < 5) printf("  CPU mismatch n %d m %d: kernel 0x%x definition 0x%x\n", n, m, got, want); ++cbad; }
         }
-        printf("  CPU check of %d elements against the definition: %zu differ\n", sample, cbad);
+        printf("  CPU check of %d elements against the definition%s: %zu differ\n", sample, glu ? " (1e-5 relative)" : "", cbad);
         rc |= cbad ? 1 : 0;
     }
     }   // !nocheck
@@ -287,16 +369,21 @@ int main(int argc, char ** argv) {
         std::vector<float> v1, v2, v3;
         for (int r = 0; r < rounds; ++r) {   // order: kernel, frank_v2, conversion; then reversed
             float t1 = 0, t2 = 0, t3 = 0;
-            if (r % 2 == 0) { t1 = time_it(run); if (!i8) { t2 = time_it(run_ref_d); t3 = time_it(run_conv); } }
-            else { if (!i8) { t3 = time_it(run_conv); t2 = time_it(run_ref_d); } t1 = time_it(run); }
+            const bool two = !i8 || addc || glu;
+            auto f2 = [&]() { if (i8) run_unfused_gemm(); else run_ref_d(); };
+            auto f3 = [&]() { if (i8) run_unfused_op(); else run_conv(); };
+            if (r % 2 == 0) { t1 = time_it(run); if (two) { t2 = time_it(f2); t3 = time_it(f3); } }
+            else { if (two) { t3 = time_it(f3); t2 = time_it(f2); } t1 = time_it(run); }
             v1.push_back(t1); v2.push_back(t2); v3.push_back(t3);
             printf("  round %d: kernel %.3f ms (%.1f TFLOPS)", r, t1, flop / t1 / 1e9);
             if (!i8) printf("; frank_v2 %.3f ms + conversion %.3f ms = %.3f ms", t2, t3, t2 + t3);
+            if (addc || glu) printf("; frank_i8_gemm_f32 %.3f ms + %s %.3f ms = %.3f ms", t2, addc ? "ADD" : "GLU", t3, t2 + t3);
             printf("\n");
         }
         auto med = [](std::vector<float> v) { std::sort(v.begin(), v.end()); return v[v.size() / 2]; };
         printf("  median of %d rounds: kernel %.3f ms", rounds, med(v1));
         if (!i8) printf("; frank_v2 %.3f + conversion %.3f = %.3f ms", med(v2), med(v3), med(v2) + med(v3));
+        if (addc || glu) printf("; unfused %.3f + %.3f = %.3f ms", med(v2), med(v3), med(v2) + med(v3));
         printf("\n");
     }
     return rc;

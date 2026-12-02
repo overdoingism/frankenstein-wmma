@@ -111,3 +111,24 @@ out[n][m] = round_T( fma( d[n][m], s_tok[n], bias[m] ) )
 | 52 | `uint32_t` | `N` |
 | 56 | `uint32_t` | `K` |
 | 60 | `float` | `scale` (the token scale when `s_tok` is null) |
+
+### The fused int8 kernels (`frank_v2_i8_addc`, `frank_v2_i8_glu`; added 2026-12-02)
+
+The int8 `f32` kernel with one more step of a transformer layer in its epilogue (`tools/mkepi.py --addc` / `--glu`); the same
+arguments, launch and conditions as above except for offset 8, no bias, and for `glu` the output:
+
+```
+y[n][m] = fmaf(d[n][m], s_tok[n], +0)                    d as frank_i8_gemm_f32
+frank_i8_gemm_f32_addc: out[n][m] = y[n][m] + C[n][m]    (the residual add: a second rounding, as an ADD after the GEMM)
+frank_i8_gemm_glu:      out[n][2q + j] = silu(y[n][4q + j]) * y[n][4q + 2 + j]   (j = 0, 1; q < M / 4)
+```
+
+- `addc`: offset 8 is `C` (f32, `N` rows of `M`, row stride `M`). `C` may be `out` itself (each element is read, then written, by
+  the same lane). Bit-identical to `frank_i8_gemm_f32` followed by an f32 add kernel.
+- `glu`: a SwiGLU FFN's gate and up projections as one GEMM: `M = 2F` weight rows in groups of four — rows `4q`, `4q + 1` the gate
+  channels `2q`, `2q + 1`, rows `4q + 2`, `4q + 3` the up channels `2q`, `2q + 1` (`alpha_vec` interleaved likewise) — and `out` the
+  GLU output, f32, `N` rows of `F`, row stride `F`. `silu(x) = x / (1 + expf(-x))` with the instructions the HIP compiler emits for
+  it at -O3 on gfx1201 (those of `frank_v2_glu`). Bit-identical to `frank_i8_gemm_f32` over the same rows followed by a GLU kernel
+  with that `silu`. Offset 8 is unused. `M % 4 == 0`.
+- `test/epicheck.cpp` checks both against the exact integer sum + the conversion + an ADD / GLU kernel (bit for bit), and against
+  the definition on the CPU (the GLU within 1e-5: the CPU's `expf` is not the GPU's).

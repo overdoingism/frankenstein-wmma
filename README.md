@@ -13,10 +13,11 @@ Written by Claude (AI). Status: experimental.
 | `tools/mkv1.py` → `frank_v1` | v1: the reference's main loop without LDS — A read straight into VGPRs like B, ring buffers, no barrier; bit-identical to the reference but bound by the memory pipeline (~half speed; `docs/DESIGN-v1.md`) |
 | `tools/mkv1.py --frag` → `frank_v2` | v2: v1 with A and B in the fragment layout (every load 512 consecutive bytes; `docs/ABI.md`); bit-identical, +2.4–2.9 % at the power limit; since 2026-11-29 with the wait between the two K steps of a half-block dropped (2026-12-02: no longer at a half-block's start, where the 11-29 version could give wrong sums; `docs/NOTES.md`; `--dep0` keeps every wait) |
 | `tools/mkepi.py` → `frank_v2_bf16`, `frank_v2_f16`, `frank_v2_i8_{bf16,f16,f32}` | v2 with an output epilogue: a per-token scale and a bias, output bf16 / f16 (/ f32), in the kernel; the fp8 ones bit-identical to v2 followed by a separate conversion kernel; the `i8` ones: the same main loop with int8 × int8 → int32 WMMAs (`docs/ABI.md`, "Output epilogue") |
+| `tools/mkepi.py --addc / --glu` → `frank_v2_i8_addc`, `frank_v2_i8_glu` | the int8 f32 kernel with the residual add, or a SwiGLU's gate / up projections (interleaved) and the GLU, in its epilogue; bit-identical to the f32 kernel followed by an add / GLU kernel (`docs/ABI.md`, "The fused int8 kernels") |
 | `docs/ABI.md` | the operation, the argument layout and the launch |
 | `docs/NOTES.md` | measurements: what limits the GEMM on gfx1201 and where its energy goes |
 | `test/extcheck.cpp` | bit-for-bit check against hipBLASLt or another kernel; sustained-load mode |
-| `test/epicheck.cpp` | the output-epilogue kernels bit for bit against v2 + a conversion kernel, or the exact int8 sum |
+| `test/epicheck.cpp` | the output-epilogue kernels bit for bit against v2 + a conversion kernel, or the exact int8 sum (+ an add / GLU kernel for the fused ones) |
 | `tools/` | `mklogic.py` + `tcl.sh` (regenerate a hipBLASLt kernel's assembly), `mkext.py` (our argument layout), `ablate.py` (energy ablation variants), `build.sh` |
 
 ## Build and check
