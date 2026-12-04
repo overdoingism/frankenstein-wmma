@@ -132,3 +132,19 @@ frank_i8_gemm_glu:      out[n][2q + j] = silu(y[n][4q + j]) * y[n][4q + 2 + j]  
   with that `silu`. Offset 8 is unused. `M % 4 == 0`.
 - `test/epicheck.cpp` checks both against the exact integer sum + the conversion + an ADD / GLU kernel (bit for bit), and against
   the definition on the CPU (the GLU within 1e-5: the CPU's `expf` is not the GPU's).
+
+## Split K (hipBLASLt's GlobalSplitU; added 2026-12-04)
+
+For few output tiles hipBLASLt splits K (`GSUn1`: at run time `min(floor(K / 64 / 3), floor(CUs / workgroups))`, 128 × 128
+tiles, CUs as HIP reports them; e.g. `M` = 48, `N` = 2048, `K` = 5248 → 2). v2 gives the same bits as follows
+(`test/gsucheck.cpp`; checked for 2 to 10 slices, `M` 32 / 48 / 96, `K` 2432 / 5120 / 5248, `beta` 0 and 1, solution 131364 —
+626 with `SS0`, `SVW8` — and 131358):
+
+- slices interleaved by the depth (TensileLite `GSUC0`): of the `nb = K / 64` K blocks, slice `g` takes blocks `g`, `g + gsu`,
+  `g + 2 gsu`, …; the first `nb % gsu` slices one more. Each slice's own copy of `A` and `B` holds only its blocks, in order, in
+  the fragment layout of its row length;
+- per slice, v2 over that copy with `alpha_vec` 1, `scale_b` 1, `beta` 0 (its raw sums; StaggerU follows from the slice's loop
+  count, as in hipBLASLt's slice);
+- the post-split sum of hipBLASLt's conversion kernel, each step rounded on its own: `acc = 0; acc += P[0]; … acc += P[gsu-1];
+  acc *= scale_b; acc *= alpha_vec[m]; acc += beta * C`.
+

@@ -10,6 +10,7 @@
 #                      GEMM (tools/mkepi.py --addc / --glu; docs/ABI.md, "Output epilogue")
 #   build/extcheck     bit-for-bit comparison against hipBLASLt or another code object; sustained-load mode for power probes
 #   build/epicheck     the output-epilogue kernels bit for bit against frank_v2 + a conversion kernel / the exact int8 sum
+#   build/gsucheck     hipBLASLt's split of K reproduced with frank_v2 (per-slice operands + the post-split sum), bit for bit
 # ROCM_PATH: a ROCm with clang for gfx1201 and hipBLASLt (default: the ROCm 10 wheel used here).  Written by Claude (AI), 2026-11-28.
 set -e
 cd "$(dirname "$0")/.."
@@ -29,4 +30,5 @@ for t in bf16 f16 f32; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2
 for f in addc glu; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_i8_$f.s --out=f32 --i8 --$f; asm build/frank_v2_i8_$f.s frank_v2_i8_$f; done
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/extcheck.cpp -lhipblaslt -o build/extcheck
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/epicheck.cpp -o build/epicheck
+$ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/gsucheck.cpp -lhipblaslt -o build/gsucheck
 ls -l build/frank626.co build/frank_v1.co build/frank_v2*.co build/extcheck build/epicheck
