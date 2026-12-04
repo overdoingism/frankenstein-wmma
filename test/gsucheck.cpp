@@ -8,6 +8,8 @@
 //     (= scale_b here); acc *= alpha_vec[m]; (+ beta * C).
 // So: per slice, v2 over a copy of A and B holding only that slice's K blocks (alpha_vec 1, scale_b 1, beta 0: the raw sums), then
 // the combine on the host.  GSU: $GSU, else hipBLASLt's auto rule min(floor(K / 64 / 3), floor(32 / workgroups)).
+// GSUCO=<code object> (tools/mkvar.py --gsu, e.g. build/frank_v2_gsu.co): instead of per-slice copies and launches, that kernel in
+// one launch over tiles x slices, on the whole A and B in the fragment layout, writing slice g's raw sums at D + g M N.
 // usage: gsucheck CO M N K   env IDX (default 131364)            (written by Claude (AI), 2026-12-04)
 #include <hip/hip_runtime.h>
 #include <hipblaslt/hipblaslt.h>
@@ -109,6 +111,24 @@ int main(int argc, char ** argv) {
 
     const int nIter = K / 64, q = nIter / gsu, r = nIter % gsu;
     std::vector<float> acc((size_t) M * N, 0.f), part((size_t) M * N);
+    if (getenv("GSUCO")) {   // one launch of the split kernel
+        hipModule_t gmod; hipFunction_t gfn;
+        CHECK(hipModuleLoad(&gmod, getenv("GSUCO"))); CHECK(hipModuleGetFunction(&gfn, gmod, "frank_fp8_gemm"));
+        const std::vector<uint8_t> fa = to_frag(ha, M, K), fb = to_frag(hb, N, K);
+        uint8_t * ax; uint8_t * bx; float * pp;
+        CHECK(hipMalloc(&ax, fa.size())); CHECK(hipMalloc(&bx, fb.size())); CHECK(hipMalloc(&pp, (size_t) gsu * M * N * 4));
+        CHECK(hipMemcpy(ax, fa.data(), fa.size(), hipMemcpyHostToDevice)); CHECK(hipMemcpy(bx, fb.data(), fb.size(), hipMemcpyHostToDevice));
+        CHECK(hipMemset(pp, 0x7f, (size_t) gsu * M * N * 4));
+        struct { ext_args x; uint32_t gsu, pad; } x2{ {pp, pp, ax, bx, av1, sb1, (uint32_t) M, (uint32_t) N, (uint32_t) K, 0.f}, (uint32_t) gsu, 0 };
+        size_t sz = 72;
+        void * cfg[] = { HIP_LAUNCH_PARAM_BUFFER_POINTER, &x2, HIP_LAUNCH_PARAM_BUFFER_SIZE, &sz, HIP_LAUNCH_PARAM_END };
+        CHECK(hipModuleLaunchKernel(gfn, (unsigned) (((M + 127) / 128) * ((N + 127) / 128) * gsu), 1, 1, 128, 1, 1, 0, 0, nullptr, cfg));
+        CHECK(hipDeviceSynchronize());
+        std::vector<float> all((size_t) gsu * M * N);
+        CHECK(hipMemcpy(all.data(), pp, all.size() * 4, hipMemcpyDeviceToHost));
+        for (int g = 0; g < gsu; ++g) for (size_t i = 0; i < acc.size(); ++i) acc[i] = acc[i] + all[(size_t) g * M * N + i];
+        printf("# one launch of %s, %d workgroups\n", getenv("GSUCO"), ((M + 127) / 128) * ((N + 127) / 128) * gsu);
+    } else
     for (int g = 0; g < gsu; ++g) {
         std::vector<int> blocks;
         for (int i = 0; i < q + (g < r ? 1 : 0); ++i) blocks.push_back(g + gsu * i);

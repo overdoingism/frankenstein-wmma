@@ -148,3 +148,10 @@ tiles, CUs as HIP reports them; e.g. `M` = 48, `N` = 2048, `K` = 5248 → 2). v2
 - the post-split sum of hipBLASLt's conversion kernel, each step rounded on its own: `acc = 0; acc += P[0]; … acc += P[gsu-1];
   acc *= scale_b; acc *= alpha_vec[m]; acc += beta * C`.
 
+`frank_v2_gsu.co` (`tools/mkvar.py --gsu`) does the slices in one launch without copies: the kernel kept TensileLite's split
+(multiple buffers), only its number of slices was fixed at 1. A 9th argument (`uint32_t gsu` at offset 64, 72 bytes) sets it, the
+grid is `ceil(M / 128) * ceil(N / 128) * gsu` workgroups, slice `g` starts at K block `g` (4 KB into each 64-row group) and steps
+`gsu` blocks, and writes its raw sums (no `alpha_vec`, no scales, no `C`) to `D + g · M · N` (`D` dense, `M · N` floats per slice);
+the caller adds the slices and applies the scales as above (`GSUCO=build/frank_v2_gsu.co build/gsucheck …`: bit-identical to
+hipBLASLt for the same cases). `gsu` = 1 is v2.
+

@@ -17,7 +17,8 @@ Written by Claude (AI). Status: experimental.
 | `docs/ABI.md` | the operation, the argument layout and the launch |
 | `docs/NOTES.md` | measurements: what limits the GEMM on gfx1201 and where its energy goes |
 | `test/extcheck.cpp` | bit-for-bit check against hipBLASLt or another kernel; sustained-load mode |
-| `test/gsucheck.cpp` | hipBLASLt's split of K (GlobalSplitU > 1, the small-`M` shapes) reproduced with v2, bit for bit (`docs/ABI.md`, "Split K") |
+| `tools/mkvar.py --gsu` → `frank_v2_gsu` | v2 with hipBLASLt's split of K (GlobalSplitU) in one launch: slice count as an argument, each slice's raw sums to its own block of `D` (`docs/ABI.md`, "Split K") |
+| `test/gsucheck.cpp` | hipBLASLt's split of K (GlobalSplitU > 1, the small-`M` shapes) reproduced with v2 (per-slice copies, or `frank_v2_gsu` in one launch), bit for bit (`docs/ABI.md`, "Split K") |
 | `test/epicheck.cpp` | the output-epilogue kernels bit for bit against v2 + a conversion kernel, or the exact int8 sum (+ an add / GLU kernel for the fused ones) |
 | `tools/` | `mklogic.py` + `tcl.sh` (regenerate a hipBLASLt kernel's assembly), `mkext.py` (our argument layout), `ablate.py` (energy ablation variants), `build.sh` |
 

@@ -3,6 +3,7 @@
 #   build/frank626.co  reference: hipBLASLt's MT128x128x64 fp8 TN kernel (TensileLite logic solution 626) in our argument layout
 #   build/frank_v1.co  v1: the reference's main loop without LDS (tools/mkv1.py)
 #   build/frank_v2.co  v2: v1 with A and B in the fragment layout (tools/mkv1.py --frag; docs/ABI.md)
+#   build/frank_v2_gsu.co  v2 with hipBLASLt's split of K in one launch (tools/mkvar.py --gsu; docs/ABI.md, "Split K")
 #   build/frank_v2_glu.co  v2 for a SwiGLU's gate / up weights interleaved, the GLU and its channel amax in the epilogue (--glu)
 #   build/frank_v2_{bf16,f16}.co, build/frank_v2_i8_{bf16,f16,f32}.co  v2 (fp8) and its iu8 version with the output epilogue: a
 #                      per-token scale, a bias, output bf16 / f16 / f32 (tools/mkepi.py; docs/ABI.md, "Output epilogue")
@@ -23,6 +24,8 @@ python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v1.s
 asm build/frank_v1.s frank_v1
 python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2.s --frag
 asm build/frank_v2.s frank_v2
+python3 tools/mkvar.py build/frank_v2.s build/frank_v2_gsu.s --gsu
+asm build/frank_v2_gsu.s frank_v2_gsu
 python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2_glu.s --frag --glu
 asm build/frank_v2_glu.s frank_v2_glu
 for t in bf16 f16; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_$t.s --out=$t; asm build/frank_v2_$t.s frank_v2_$t; done

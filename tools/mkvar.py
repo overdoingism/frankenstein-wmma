@@ -17,13 +17,20 @@
 #                   of 4-bit weights read in the loop (results wrong; with --valu a model of decoding MXFP4 in the loop)
 #   --ldd           the row stride of D and C from a 9th argument (u32 at offset 64, kernarg segment 72 bytes) instead of M: the
 #                   GEMM of a block of A's rows writes into a larger D (K1 converts and multiplies the weights in row chunks)
+#   --gsu           hipBLASLt's split of K in one launch (2026-12-04): the number of slices from a 9th argument (u32 at offset 64,
+#                   kernarg segment 72 bytes; 1 = no split) instead of the constant 1 of kernel info0, and the slice's first K
+#                   block at 4 KB x slice (the fragment layout) instead of 64 bytes.  The kernel keeps TensileLite's split: grid
+#                   = tiles x slices, slice g reads the K blocks g, g + slices, ... (the read increment is already 4 KB x
+#                   slices), its own loop count and StaggerU, and writes its raw sums (no alpha, no scales) to D + g M N; the
+#                   caller sums the slices as hipBLASLt's post-split kernel does (docs/ABI.md, "Split K").  Check with
+#                   build/gsucheck (GSUCO=).
 # The WMMA sequence and operand bytes do not change, so the results stay bit-identical (check with build/extcheck).
 # Written by Claude (AI), 2026-11-29.
 import re, sys
 
 args = sys.argv[1:]
 src, dst = args[0], args[1]
-opt = {"cu": False, "th_a": None, "th_b": None, "prefetch": 0, "dep": None, "ldd": False, "valu": 0, "ahalf": False}
+opt = {"cu": False, "th_a": None, "th_b": None, "prefetch": 0, "dep": None, "ldd": False, "valu": 0, "ahalf": False, "gsu": False}
 i = 2
 while i < len(args):
     a = args[i]
@@ -35,12 +42,14 @@ while i < len(args):
     elif a == "--ldd": opt["ldd"] = True
     elif a == "--valu": i += 1; opt["valu"] = int(args[i])
     elif a == "--ahalf": opt["ahalf"] = True
+    elif a == "--gsu": opt["gsu"] = True
     else: sys.exit(f"unknown option {a}")
     i += 1
 
 L = open(src).read().split("\n")
 out = []
 n_a = n_b = n_dep = n_valu = 0
+n_gsu = [0, 0]; gsuc = [False]
 in_loop = False
 def next_instr(j):   # the next line that is an instruction (skips comments, blank lines and load waits)
     while j < len(L):
@@ -60,6 +69,23 @@ for li, line in enumerate(L):
             line = line.replace("64", "72")
         if line.strip().startswith(".group_segment_fixed_size:"):   # the argument list ends before it
             out.extend(["      - .name:            ldd", "        .size:            4", "        .offset:          64",
+                        "        .value_kind:      by_value", "        .value_type:      u32"])
+    if opt["gsu"]:
+        if line.startswith("s_mov_b32 s22, 0x22200001"):
+            out += ["s_load_b32 s22, s[sgprKernArgAddress:sgprKernArgAddress+1], 64                      // GSU (mkvar.py --gsu)",
+                    "s_wait_kmcnt 0",
+                    "s_or_b32 s22, s22, 0x22200000                 // kernel info0: StaggerU as hipBLASLt passes it, GSU from the argument"]
+            n_gsu[0] += 1
+            continue
+        if line.strip() in ("label_GSUC_A:", "label_GSUC_B:"): gsuc[0] = True
+        if line.strip() in ("label_GSUC_A_End:", "label_GSUC_B_End:"): gsuc[0] = False
+        if re.match(r"s_mul_(hi_u32|i32) s1[67], 64, s\[sgprGSUSumIdx\]", line) or (gsuc[0] and re.match(r"s_mul_(hi_u32|i32) s1[67], s16, 64$", line.strip())):
+            line = line.replace(", 64,", ", 0x1000,").replace(", 64", ", 0x1000") + "     // FRANK v2 --gsu: a K block is 4 KB"
+            n_gsu[1] += 1
+        if line.strip() == ".kernarg_segment_size:       64":
+            line = line.replace("64", "72")
+        if line.strip().startswith(".group_segment_fixed_size:"):
+            out.extend(["      - .name:            gsu", "        .size:            4", "        .offset:          64",
                         "        .value_kind:      by_value", "        .value_type:      u32"])
     if opt["cu"] and line.strip().startswith(".amdhsa_wavefront_size32"):
         out.append(line)
@@ -81,4 +107,5 @@ for li, line in enumerate(L):
             # offset relative to this instruction (8 bytes each); the target ranges are approximate
             out.append(f"s_prefetch_inst_pc_rel {2048 * k - 8 * k}, null, 31                 // instruction prefetch (mkvar.py)")
 open(dst, "w").write("\n".join(out))
+if opt["gsu"] and n_gsu != [1, 8]: sys.exit(f"--gsu: expected 1 info0 line and 8 offset multiplies (A, B; GSUC 0 and 1; hi and lo), found {n_gsu}")
 print(f"{dst}: cu={opt['cu']} A loads changed {n_a}, B loads changed {n_b}, prefetch {opt['prefetch']}, dependency waits changed {n_dep}, A loads with dummy VALU {n_valu}", file=sys.stderr)
