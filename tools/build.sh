@@ -14,6 +14,8 @@
 #   build/gsucheck     hipBLASLt's split of K reproduced with frank_v2 (per-slice operands + the post-split sum), bit for bit
 #   build/frank_wmma.o the host API (host/frank_wmma.h, docs/HOST.md); build/frank_wmma_co.c: frank_v2.co and frank_v2_gsu.co as C
 #                      arrays (tools/embed.py)
+#   build/hostcheck    the host API end to end on the GPU against the CPU reference and frank626 (test/hostcheck.cpp)
+#   build/refcheck     the CPU reference against brute force, and the quantization kernel's chunk code run on the CPU (no GPU)
 # ROCM_PATH: a ROCm with clang for gfx1201 and hipBLASLt (default: the ROCm 10 wheel used here).  Written by Claude (AI), 2026-11-28.
 set -e
 cd "$(dirname "$0")/.."
@@ -37,8 +39,10 @@ $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/extcheck.cpp -lh
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/epicheck.cpp -o build/epicheck
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/gsucheck.cpp -lhipblaslt -o build/gsucheck
 $ROCM_PATH/bin/hipcc -O3 -std=c++17 --offload-arch=gfx1201 -Wall -Wextra -c host/frank_wmma.cpp -o build/frank_wmma.o
+$ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 -Wall -Wextra -Ihost test/hostcheck.cpp host/frank_wmma.cpp -o build/hostcheck
+$CL++ -O2 -std=c++17 -Wall -Wextra -Ihost test/refcheck.cpp -o build/refcheck
 printf '#include "frank_wmma.h"\nint main(void) { return frank_keep_default(2048) == 64 && frank_frag_offset(0, 0, 64) == 0 ? 0 : 1; }\n' |
   $CL -x c -std=c11 -Wall -Wextra -Werror -fsyntax-only -D__HIP_PLATFORM_AMD__ -I$ROCM_PATH/include -Ihost -   # the header is C too
 python3 tools/embed.py build/frank_wmma_co.c build/frank_v2.co build/frank_v2_gsu.co
 $CL -x c -std=c11 -c build/frank_wmma_co.c -o build/frank_wmma_co.o
-ls -l build/frank626.co build/frank_v1.co build/frank_v2*.co build/extcheck build/epicheck build/gsucheck build/frank_wmma.o
+ls -l build/frank626.co build/frank_v1.co build/frank_v2*.co build/extcheck build/epicheck build/gsucheck build/frank_wmma.o build/hostcheck build/refcheck
