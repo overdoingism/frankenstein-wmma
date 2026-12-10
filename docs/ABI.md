@@ -70,6 +70,25 @@ v2 reads `A` and `B` in a permuted layout instead of row-major (`D`, `C`, the ot
 
 `test/extcheck.cpp` (`to_frag`) builds it from row-major data; with `FRAG=1` the kernel under test gets the permuted copies.
 
+## Row and token tails (v2 and the split-K kernel; added 2026-12-11)
+
+`frank_v2` and `frank_v2_gsu` take any `M` (rows of `A`) and `N` (rows of `B`) from 1, like the reference; only `K` must be a
+multiple of 64. The operands are padded to whole 64-row groups (the host API's quantizers write zeros there), and:
+
+- reading: each lane reads its 16 bytes at a fixed offset from its workgroup's tile (128 rows of `A`, 128 of `B`: two groups
+  each); the buffer descriptors' size is that of the padded operand, so a group beyond it (`M` <= 64: the tile's second group)
+  reads zeros. Rows in the padding contribute only to outputs that are not stored.
+- writing: TensileLite's edge code, unchanged from hipBLASLt's kernel -- the last tile in `M` (when `M % 128 != 0`) stores one
+  value at a time with a bounds check on `M` and `N`; the last tile in `N` (when `N % 128 != 0`) stores 4 values (along `M`) at a
+  time with a check on `N`; the other tiles store 4 values at a time (16-byte stores at 4-byte-aligned addresses when `M % 4 != 0`,
+  as hipBLASLt's kernel does). hipBLASLt's logic file asserts nothing on `M` or `N` for solution 626 (`AssertFree0ElementMultiple`
+  and `AssertFree1ElementMultiple` 1).
+- the split-K kernel's raw sums use the same stores (TensileLite's multiple-buffer path) into `D + g M N`.
+
+So the shapes of a projection split over several GPUs (20 or 24 rows per card), 260 / 324-row projections or token counts that
+are not multiples of 16 need no other kernel. `test/run-standalone-checks.sh` checks v2 against the reference kernel and against
+hipBLASLt (one pass and split) at such shapes (`M` 1 .. 8192 with 20, 24, 260, 324, 1001, `N` 1 .. 2048 with 33, 65, 683).
+
 ## Output epilogue (`frank_v2_bf16`, `frank_v2_f16`, `frank_v2_i8_*`; added 2026-12-02)
 
 v2 with an epilogue that writes the final tensor (`tools/mkepi.py`; requested for an fp8 / int8 `Linear` in a diffusion model,

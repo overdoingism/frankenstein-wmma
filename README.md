@@ -20,16 +20,22 @@ Written by Claude (AI). Status: experimental.
 | `tools/mkvar.py --gsu` → `frank_v2_gsu` | v2 with hipBLASLt's split of K (GlobalSplitU) in one launch: slice count as an argument, each slice's raw sums to its own block of `D` (`docs/ABI.md`, "Split K") |
 | `test/gsucheck.cpp` | hipBLASLt's split of K (GlobalSplitU > 1, the small-`M` shapes) reproduced with v2 (per-slice copies, or `frank_v2_gsu` in one launch), bit for bit (`docs/ABI.md`, "Split K") |
 | `test/epicheck.cpp` | the output-epilogue kernels bit for bit against v2 + a conversion kernel, or the exact int8 sum (+ an add / GLU kernel for the fused ones) |
-| `tools/` | `mklogic.py` + `tcl.sh` (regenerate a hipBLASLt kernel's assembly), `mkext.py` (our argument layout), `ablate.py` (energy ablation variants), `build.sh` |
+| `host/frank_wmma.h`, `host/frank_wmma.cpp` | a host API for callers with f32 / f16 / bf16 activations and row-major weights: fp8 quantization straight into the fragment layout (row scales, one batch scale, optional power-of-two scales and kept channels), hipBLASLt's split of K and its post-split sum, code-object loading and launches (`docs/HOST.md`); it changes values against an f16 / int8 GEMM |
+| `host/frank_ref.hpp` | the host API's numerics on the CPU (exact except the GEMM's own sum) |
+| `test/hostcheck.cpp`, `test/refcheck.cpp`, `test/run-standalone-checks.sh` | the host API end to end on the GPU against the CPU reference and `frank626`; the CPU reference against brute force (no GPU); every GPU check of the host API and of the row / token tails (`docs/ABI.md`, "Row and token tails") |
+| `tools/` | `mklogic.py` + `tcl.sh` (regenerate a hipBLASLt kernel's assembly), `mkext.py` (our argument layout), `ablate.py` (energy ablation variants), `embed.py` (code objects as C arrays), `build.sh` |
 
 ## Build and check
 
 ```bash
-tools/build.sh                                            # build/frank626.co, frank_v1.co, frank_v2*.co, extcheck, epicheck
+tools/build.sh                                            # build/frank626.co, frank_v1.co, frank_v2*.co, extcheck, epicheck, gsucheck,
+                                                          # frank_wmma.o (host API), hostcheck, refcheck
 IDX=131358 build/extcheck build/frank626.co               # the reference against hipBLASLt (gate / up shape)
 REFCO=build/frank626.co build/extcheck build/frank_v1.co 5120 2048 17536
 build/epicheck build/frank_v2_bf16.co frank_fp8_gemm_bf16 28672 10792 5376   # against build/frank_v2.co + a conversion kernel
 build/epicheck build/frank_v2_i8_f16.co frank_i8_gemm_f16 5120 12000 5120      # against the exact int8 sum
+build/refcheck                                            # the host API's CPU reference (no GPU)
+test/run-standalone-checks.sh                             # the host API and the row / token tails on the GPU
 ```
 
 `ROCM_PATH` points at a ROCm with clang for `gfx1201` and hipBLASLt; regenerating a kernel with `tools/tcl.sh` also needs
