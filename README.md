@@ -41,6 +41,13 @@ test/run-standalone-checks.sh                             # the host API and the
 `ROCM_PATH` points at a ROCm with clang for `gfx1201` and hipBLASLt; regenerating a kernel with `tools/tcl.sh` also needs
 hipBLASLt's sources (`HIPBLASLT_SRC`) and a Python environment for TensileLite (`TENSILE_VENV`).
 
+## Timestamp
+
+Some commits of `main` are timestamped: a manifest of the sha256 of the commit's `git archive` and of each of its files
+carries RFC 3161 timestamps (FreeTSA, DigiCert) and an OpenTimestamps proof, in [`stamps/`](stamps/) (one folder per
+commit; [`stamps/README.md`](stamps/README.md) says how to check them).  A commit cannot carry its own digest, so the
+folder of a stamped commit is added by the commit right after it.  Stamped so far: `409c9fe40b24`.
+
 ## References
 
 - E. Frantar, R. L. Castro, J. Chen, T. Hoefler, D. Alistarh, *MARLIN: Mixed-Precision Auto-Regressive Parallel Inference on Large
