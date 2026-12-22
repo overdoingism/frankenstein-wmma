@@ -174,3 +174,39 @@ grid is `ceil(M / 128) * ceil(N / 128) * gsu` workgroups, slice `g` starts at K 
 the caller adds the slices and applies the scales as above (`GSUCO=build/frank_v2_gsu.co build/gsucheck …`: bit-identical to
 hipBLASLt for the same cases). `gsu` = 1 is v2.
 
+## bf16 GEMM with a SwiGLU (`frank_bf16_glu`; added 2026-12-23)
+
+hipBLASLt's bf16 MT96x128x64 TN kernel (`kernels/ref540`) with the gate and up projections of a SwiGLU FFN as one GEMM and the GLU in its
+epilogue (`tools/mkbf16glu.py`). Symbol `frank_bf16_gemm_glu`. No bias.
+
+```
+y[n][m]   = bf16( sum_k A[m][k] * B[n][k] )                          m < M = 2F; rows 0 .. F-1 the gate, F .. 2F-1 the up projection
+out[n][c] = bf16( float(bf16(silu(y[n][c]))) * float(y[n][F + c]) )  silu(x) = x / (1 + exp(-x)), c < F
+```
+
+- `A` (weights, `M` rows of `K`), `B` (activations, `N` rows of `K`): bf16, plain row-major, dense: no permutation, no padding.
+- `out`: bf16, `N` rows of `F`, dense. Nothing is written outside of it.
+- Conditions: `M % 32 == 0`, `K % 64 == 0`, any `N` >= 1; `2 M K` < 2^32 bytes, `256 F` < 2^31.
+- Launch: one-dimensional grid of `ceil(M / 96) * ceil(N / 128)` workgroups of 128 threads, no dynamic LDS; `gfx1201`.
+
+| offset | type | name |
+|---|---|---|
+| 0 | `bf16 *` | `out` |
+| 8 | 8 bytes | 0 |
+| 16 | `const bf16 *` | `A` |
+| 24 | `const bf16 *` | `B` |
+| 32, 40 | 8 bytes each | 0 |
+| 48 | `uint32_t` | `M` (= 2F) |
+| 52 | `uint32_t` | `N` |
+| 56 | `uint32_t` | `K` |
+| 60 | 4 bytes | 0 |
+
+Bits: not those of hipBLASLt on the same operands. hipBLASLt's kernel starts its sum over `K` at a block that depends on the row's workgroup
+(StaggerU), so there a gate row and its up row, `F` rows apart, are summed in different `K` orders; here the pair shares a workgroup and one
+order. The output equals bit for bit hipBLASLt (index 107350) on `A` with its rows interleaved (16 gate rows, their 16 up rows, ...) followed
+by the GLU, which is what `test/bf16glucheck.cpp` checks. Against the plain layout 0.08 % of the outputs differ in the last bit
+(`M` 28672, `K` 5376, random operands), and the rms error to the exact result is the same (3.4322e-3 both). `silu` is a six-instruction sequence
+whose 65,536 possible bf16 results are all equal to the formula above (`bf16glucheck CO all`).
+
+Speed (one R9700, 240 W, `M` 28672, `N` 15041, `K` 5376, sustained): 42.5-44.7 ms, against 44.6-46.8 ms for hipBLASLt followed by a GLU
+kernel (-4.3 to -5.0 %) and 43.3-45.1 ms for hipBLASLt alone (the fused kernel writes half as much).
