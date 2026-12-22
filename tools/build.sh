@@ -11,6 +11,8 @@
 #                      GEMM (tools/mkepi.py --addc / --glu; docs/ABI.md, "Output epilogue")
 #   build/frank_bf16_glu.co  bf16: hipBLASLt's MT96x128x64 TN kernel (kernels/ref540) with a SwiGLU's gate / up as one GEMM and the GLU in the
 #                      epilogue, plain row-major operands (tools/mkbf16glu.py; docs/ABI.md, "bf16 GEMM with a SwiGLU"); build/bf16glucheck
+#   build/frank_bf16_glu_f32.co  the same with f32 output and the gate and up weights at two addresses, from the bf16 x bf16 -> f32 kernel
+#                      (kernels/refbss; tools/mkbf16gluf32.py): bit-identical to the two separate GEMMs and the GLU; build/bf16gluf32check
 #   build/extcheck     bit-for-bit comparison against hipBLASLt or another code object; sustained-load mode for power probes
 #   build/epicheck     the output-epilogue kernels bit for bit against frank_v2 + a conversion kernel / the exact int8 sum
 #   build/gsucheck     hipBLASLt's split of K reproduced with frank_v2 (per-slice operands + the post-split sum), bit for bit
@@ -40,9 +42,12 @@ for f in addc glu; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_i8_
 python3 tools/mkext.py kernels/ref540/tensile540.s build/frank540.s --name frank_bf16_gemm --kinfo0 0x01200001 --kinfo1 0x08010008
 python3 tools/mkbf16glu.py build/frank540.s build/frank_bf16_glu.s
 asm build/frank_bf16_glu.s frank_bf16_glu
+python3 tools/mkbf16gluf32.py kernels/refbss/tensile_bss.s build/frank_bf16_glu_f32.s
+asm build/frank_bf16_glu_f32.s frank_bf16_glu_f32
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/extcheck.cpp -lhipblaslt -o build/extcheck
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/epicheck.cpp -o build/epicheck
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/gsucheck.cpp -lhipblaslt -o build/gsucheck
+$ROCM_PATH/bin/hipcc -O3 -std=c++17 --offload-arch=gfx1201 test/bf16gluf32check.cpp -lhipblas -o build/bf16gluf32check
 $ROCM_PATH/bin/hipcc -O3 -std=c++17 --offload-arch=gfx1201 test/bf16glucheck.cpp -lhipblaslt -o build/bf16glucheck
 $ROCM_PATH/bin/hipcc -O3 -std=c++17 --offload-arch=gfx1201 -Wall -Wextra -c host/frank_wmma.cpp -o build/frank_wmma.o
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 -Wall -Wextra -Ihost test/hostcheck.cpp host/frank_wmma.cpp -o build/hostcheck

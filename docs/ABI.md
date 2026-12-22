@@ -210,3 +210,37 @@ whose 65,536 possible bf16 results are all equal to the formula above (`bf16gluc
 
 Speed (one R9700, 240 W, `M` 28672, `N` 15041, `K` 5376, sustained): 42.5-44.7 ms, against 44.6-46.8 ms for hipBLASLt followed by a GLU
 kernel (-4.3 to -5.0 %) and 43.3-45.1 ms for hipBLASLt alone (the fused kernel writes half as much).
+
+### f32 output, separate weights (`frank_bf16_glu_f32`; added 2026-12-23)
+
+For a caller that keeps the gate and up weights as two matrices and wants f32 out (ggml-cuda). Made from the kernel `hipblasGemmEx` runs for
+bf16 x bf16 -> f32 (`kernels/refbss`) by `tools/mkbf16gluf32.py`. Symbol `frank_bf16_gemm_glu_f32`. No bias.
+
+```
+g[n][c] = sum_k G[c][k] * B[n][k] + 0,   u[n][c] = sum_k U[c][k] * B[n][k] + 0      f32
+out[n][c] = x / (1 + expf(-x)) * u[n][c],  x = g[n][c]                              f32, N rows of F
+```
+
+- `G`, `U`: bf16, `F` rows of `K`, row-major, dense, anywhere within 4 GB of each other: `A` is the lower of the two addresses, `gate_off` and `up_off` the
+  byte offsets of `G` and `U` from it. `B`: bf16, `N` rows of `K`.
+- Conditions: `F % 64 == 0`, `K % 32 == 0`, any `N` >= 1; each offset + `2 F K` < 2^32, `512 F` < 2^31. `G` and `U` are read without a bounds check.
+- Launch: one-dimensional grid of `(F / 64) * ceil(N / 128)` workgroups of 128 threads.
+
+| offset | type | name |
+|---|---|---|
+| 0 | `float *` | `out` |
+| 8 | 8 bytes | 0 |
+| 16 | `const bf16 *` | `A` (the lower of `G`, `U`) |
+| 24 | `const bf16 *` | `B` |
+| 32 | `uint32_t` | `gate_off` (bytes) |
+| 36 | `uint32_t` | `up_off` (bytes) |
+| 40 | 8 bytes | 0 |
+| 48 | `uint32_t` | `M` (= 2F) |
+| 52 | `uint32_t` | `N` |
+| 56 | `uint32_t` | `K` |
+| 60 | 4 bytes | 0 |
+
+Bits: those of the two `hipblasGemmEx` calls followed by ggml-cuda's GLU kernel, where these calls run that same kernel (checked for `K` 4096 .. 5376,
+`F` 9728 .. 21504, `N` 96 .. 8192: `test/bf16gluf32check.cpp`): a workgroup takes 64 channels and staggers its start in `K` as the separate GEMM's
+workgroup of 128 rows does. Smaller matrices or fewer tokens run other hipBLASLt kernels, which sum in another order. Speed (one R9700, 240 W, random
+operands, sustained): `F` 14336, `N` 2048, `K` 4096 4.87 ms against 5.41 (-10 %); 17920, 2048, 5120 7.84 against 8.31 (-6 %).
