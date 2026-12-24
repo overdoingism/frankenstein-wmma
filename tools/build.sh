@@ -5,6 +5,7 @@
 #   build/frank_v2.co  v2: v1 with A and B in the fragment layout (tools/mkv1.py --frag; docs/ABI.md)
 #   build/frank_v2_gsu.co  v2 with hipBLASLt's split of K in one launch (tools/mkvar.py --gsu; docs/ABI.md, "Split K")
 #   build/frank_v2_glu.co  v2 for a SwiGLU's gate / up weights interleaved, the GLU and its channel amax in the epilogue (--glu)
+#   build/frank_v2_geglu.co  the same for a GeGLU (--glu --gelu; build/gelucheck: its GELU against the compiler's for every float)
 #   build/frank_v2_{bf16,f16}.co, build/frank_v2_i8_{bf16,f16,f32}.co  v2 (fp8) and its iu8 version with the output epilogue: a
 #                      per-token scale, a bias, output bf16 / f16 / f32 (tools/mkepi.py; docs/ABI.md, "Output epilogue")
 #   build/frank_v2_i8_{addc,glu}.co  the int8 f32 kernel with the residual ADD in the epilogue, and with a SwiGLU's gate / up as one
@@ -36,6 +37,8 @@ python3 tools/mkvar.py build/frank_v2.s build/frank_v2_gsu.s --gsu
 asm build/frank_v2_gsu.s frank_v2_gsu
 python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2_glu.s --frag --glu
 asm build/frank_v2_glu.s frank_v2_glu
+python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2_geglu.s --frag --glu --gelu
+asm build/frank_v2_geglu.s frank_v2_geglu
 for t in bf16 f16; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_$t.s --out=$t; asm build/frank_v2_$t.s frank_v2_$t; done
 for t in bf16 f16 f32; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_i8_$t.s --out=$t --i8; asm build/frank_v2_i8_$t.s frank_v2_i8_$t; done
 for f in addc glu; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_i8_$f.s --out=f32 --i8 --$f; asm build/frank_v2_i8_$f.s frank_v2_i8_$f; done
@@ -46,6 +49,7 @@ python3 tools/mkbf16gluf32.py kernels/refbss/tensile_bss.s build/frank_bf16_glu_
 asm build/frank_bf16_glu_f32.s frank_bf16_glu_f32
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/extcheck.cpp -lhipblaslt -o build/extcheck
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/epicheck.cpp -o build/epicheck
+$ROCM_PATH/bin/hipcc -O3 -std=c++17 --offload-arch=gfx1201 test/gelucheck.cpp -o build/gelucheck
 $ROCM_PATH/bin/hipcc -O2 -std=c++17 --offload-arch=gfx1201 test/gsucheck.cpp -lhipblaslt -o build/gsucheck
 $ROCM_PATH/bin/hipcc -O3 -std=c++17 --offload-arch=gfx1201 test/bf16gluf32check.cpp -lhipblas -o build/bf16gluf32check
 $ROCM_PATH/bin/hipcc -O3 -std=c++17 --offload-arch=gfx1201 test/bf16glucheck.cpp -lhipblaslt -o build/bf16glucheck

@@ -32,6 +32,10 @@
 # channel's max |value| into the u32 array at the C argument (atomic max of the float bits).  Bit-identical to the two GEMMs and
 # ggml-cuda's GLU kernel.  M % 128 == 0 (F % 64 == 0); any N (a partial last token tile: its stores beyond N are dropped by the
 # buffer's size, its values left out of the channel amax); beta 0.
+# --gelu (with --glu; added 2026-12-25): the same for a GeGLU FFN: gelu(gate) * up with ggml-cuda's op_gelu, 0.5 x (1 + tanhf(sqrt(2/pi) x
+# (1 + 0.044715 x x))).  tanhf is the ROCm device library's (the same arithmetic in ROCm 10.0 and 10.2) without its branches: both of its
+# ranges are computed and one is selected, |a| is capped at 50 (tanhf is 1 from about 9 on) in place of its overflow tests, and the
+# factor 2 of exp(2 |a|) sits in the constants (exact).  test/gelucheck.cpp compares it with the library's for every float.
 # v2 also drops the wait between the two K steps of one half-block (added 2026-11-29, corrected 2026-12-02): there
 # s_wait_alu depctr_va_vdst(0) before the WMMAs that read the accumulators of the step before becomes depctr_va_vdst(15), which
 # is no wait at all (15 is the field's no-wait value).  That is safe because in the kernel's expert scheduling mode (SCHED_MODE
@@ -208,12 +212,27 @@ if "--glu" in opts:
         "v_fmac_f32 {t1}, {t2}, {t1}", "v_mul_f32 {t2}, {t3}, {t1}", "v_fma_f32 {t4}, -{t0}, {t2}, {t3}", "v_fmac_f32 {t2}, {t4}, {t1}",
         "v_fma_f32 {t0}, -{t0}, {t2}, {t3}", "s_wait_alu depctr_va_vcc(0)", "v_div_fmas_f32 {t0}, {t0}, {t1}, {t2}",
         "v_div_fixup_f32 {O}, {t0}, {O}, {X}"]
+    GELU = "--gelu" in opts
+    if GELU:   # 0.5 x (1 + tanhf(a)), a = t0; s88 = 0xbbbac73d
+        SILU = [
+            "v_mul_f32 {t0}, 0x3d372713, {X}", "v_mul_f32 {O}, 0x3f4c422a, {X}", "v_fma_f32 {t0}, {X}, {t0}, 1.0", "v_mul_f32 {t0}, {O}, {t0}",
+            # |a| >= 0.625: 1 - 2 / (1 + exp(2 |a|)) in t2
+            "v_min_num_f32 {t1}, 0x42480000, |{t0}|", "v_mul_f32 {t2}, 0x4038aa3b, {t1}", "v_rndne_f32 {t3}, {t2}",
+            "v_fma_f32 {t4}, {t1}, 0x4038aa3b, -{t2}", "v_sub_f32 {t2}, {t2}, {t3}", "v_fmamk_f32 {t4}, {t1}, 0x3325705f, {t4}",
+            "v_cvt_i32_f32 {t3}, {t3}", "v_add_f32 {t2}, {t2}, {t4}", "v_exp_f32 {t2}, {t2}", "v_ldexp_f32 {t2}, {t2}, {t3}",
+            "v_add_f32 {t2}, 1.0, {t2}", "v_mul_f32 {t3}, {t0}, {t0}", "v_rcp_f32 {t2}, {t2}",
+            # below: |a| + a^2 (|a| p(a^2)) in t3
+            "v_fmaak_f32 {t4}, s88, {t3}, 0x3ca908c9", "v_fmaak_f32 {t4}, {t3}, {t4}, 0xbd5c1c4e", "v_fmaak_f32 {t4}, {t3}, {t4}, 0x3e088382",
+            "v_fmaak_f32 {t4}, {t3}, {t4}, 0xbeaaaa99", "v_mul_f32 {t4}, |{t0}|, {t4}", "v_fma_f32 {t2}, {t2}, -2.0, 1.0",
+            "v_fma_f32 {t3}, {t3}, {t4}, |{t0}|", "v_cmp_nlt_f32 vcc_lo, |{t0}|, 0x3f200000", "s_wait_alu depctr_va_vcc(0)",
+            "v_cndmask_b32 {t2}, {t3}, {t2}, vcc_lo", "v_bfi_b32 {t2}, 0x7fffffff, {t2}, {t0}", "v_mul_f32 {O}, 0.5, {X}",
+            "v_add_f32 {t2}, 1.0, {t2}", "v_mul_f32 {O}, {O}, {t2}"]
     TMP = dict(t0="v190", t1="v191", t2="v192", t3="v193", t4="v194")
     k = new.index("s_load_b32 s45, s[sgprKernArgAddress:sgprKernArgAddress+1], 60                      // beta")
     new[k + 1:k + 1] = ["s_load_b64 s[80:81], s[sgprKernArgAddress:sgprKernArgAddress+1], 8                   // FRANK glu: the channel amax (C slot)"]
     for i, l in enumerate(new):
         if l.strip() == ".amdhsa_next_free_sgpr 80 // sgprs":
-            new[i] = l.replace("80", "88")
+            new[i] = l.replace("80", "96" if GELU else "88")
     # the full-tile path is the only one: the host takes M % 128 == 0 and beta 0 (GSU is 1 in this argument layout); a partial
     # last token tile goes through it too (the output's size drops its stores beyond N, the amax leaves those tokens out)
     for lab in ("label_GW_B0_FD0_VW4_GSU1_Else", "label_GW_B0_FD0_VW4_GSU1_Then"):
@@ -237,6 +256,8 @@ if "--glu" in opts:
                       "s_lshl_b64 s[84:85], s[82:83], 9", "s_sub_u32 s[sgprSrdD+0], s[sgprSrdD+0], s84",
                       "s_subb_u32 s[sgprSrdD+1], s[sgprSrdD+1], s85", "s_lshl_b32 s82, s82, 8", "v_add_nc_u32 v184, s82, v184",
                       "s_mul_i32 s82, s[sgprSizeJ], s[sgprStrideD1J]", "s_lshl_b32 s[sgprSrdD+2], s82, 1"]
+            if GELU: out_r += ["s_mov_b32 s88, 0xbbbac73d                                 // FRANK gelu: tanh's highest coefficient",
+                               "s_wait_alu depctr_sa_sdst(0)"]
             continue
         if l.startswith("s_lshl_b32 s8, s[sgprStrideD1J], 2"):
             out_r += ["s_lshl_b32 s8, s[sgprStrideD1J], 1                        // FRANK glu: a token of the GLU output",
@@ -248,7 +269,8 @@ if "--glu" in opts:
         m = re.match(r"buffer_store_b128 v\[(\d+):(\d+)\], v141, s\[sgprSrdD:sgprSrdD\+3\], null offen offset:0 scope:SCOPE_CU th:TH_STORE_RT", l)
         if m:
             x = int(m.group(1)); o0, o1 = (186, 187) if n_st % 2 == 0 else (188, 189)
-            out_r.append(f"// FRANK glu: silu(v{x}) * v{x + 2}, silu(v{x + 1}) * v{x + 3}")
+            act = "gelu" if GELU else "silu"
+            out_r.append(f"// FRANK glu: {act}(v{x}) * v{x + 2}, {act}(v{x + 1}) * v{x + 3}")
             for X, O, U in ((f"v{x}", f"v{o0}", f"v{x + 2}"), (f"v{x + 1}", f"v{o1}", f"v{x + 3}")):
                 out_r += [t.format(X=X, O=O, **TMP) for t in SILU]
                 out_r.append(f"v_mul_f32 {O}, {U}, {O}")

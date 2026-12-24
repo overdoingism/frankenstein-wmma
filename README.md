@@ -12,6 +12,7 @@ Written by Claude (AI). Status: experimental.
 | `kernels/ref626/frank626.s` | the same kernel with this repository's 64-byte argument layout (`tools/mkext.py`): the reference, bit-identical to hipBLASLt |
 | `tools/mkv1.py` → `frank_v1` | v1: the reference's main loop without LDS — A read straight into VGPRs like B, ring buffers, no barrier; bit-identical to the reference but bound by the memory pipeline (~half speed; `docs/DESIGN-v1.md`) |
 | `tools/mkv1.py --frag` → `frank_v2` | v2: v1 with A and B in the fragment layout (every load 512 consecutive bytes; `docs/ABI.md`); bit-identical, +2.4–2.9 % at the power limit; since 2026-11-29 with the wait between the two K steps of a half-block dropped (2026-12-02: no longer at a half-block's start, where the 11-29 version could give wrong sums; `docs/NOTES.md`; `--dep0` keeps every wait) |
+| `tools/mkv1.py --frag --glu` → `frank_v2_glu`, `… --gelu` → `frank_v2_geglu` | v2 for the gate and up projections of a SwiGLU / GeGLU FFN as one GEMM (their weight rows interleaved), the GLU and its per-channel maximum in the epilogue; bit-identical to the two GEMMs followed by a GLU kernel (`tools/mkv1.py`'s header; `docs/NOTES.md`) |
 | `tools/mkepi.py` → `frank_v2_bf16`, `frank_v2_f16`, `frank_v2_i8_{bf16,f16,f32}` | v2 with an output epilogue: a per-token scale and a bias, output bf16 / f16 (/ f32), in the kernel; the fp8 ones bit-identical to v2 followed by a separate conversion kernel; the `i8` ones: the same main loop with int8 × int8 → int32 WMMAs (`docs/ABI.md`, "Output epilogue") |
 | `tools/mkepi.py --addc / --glu` → `frank_v2_i8_addc`, `frank_v2_i8_glu` | the int8 f32 kernel with the residual add, or a SwiGLU's gate / up projections (interleaved) and the GLU, in its epilogue; bit-identical to the f32 kernel followed by an add / GLU kernel (`docs/ABI.md`, "The fused int8 kernels") |
 | `kernels/ref540/tensile540.s`, `tools/mkbf16glu.py` → `frank_bf16_glu` | hipBLASLt's MT96x128x64 bf16 TN kernel (logic solution 540), and the same main loop with a SwiGLU's gate / up projections as one GEMM and the GLU in its epilogue: plain row-major bf16 in, the GLU's bf16 out; about 4-5 % faster than the GEMM followed by a GLU kernel (`docs/ABI.md`, "bf16 GEMM with a SwiGLU") |
@@ -21,6 +22,7 @@ Written by Claude (AI). Status: experimental.
 | `test/extcheck.cpp` | bit-for-bit check against hipBLASLt or another kernel; sustained-load mode |
 | `tools/mkvar.py --gsu` → `frank_v2_gsu` | v2 with hipBLASLt's split of K (GlobalSplitU) in one launch: slice count as an argument, each slice's raw sums to its own block of `D` (`docs/ABI.md`, "Split K") |
 | `test/gsucheck.cpp` | hipBLASLt's split of K (GlobalSplitU > 1, the small-`M` shapes) reproduced with v2 (per-slice copies, or `frank_v2_gsu` in one launch), bit for bit (`docs/ABI.md`, "Split K") |
+| `test/gelucheck.cpp` | `frank_v2_geglu` against v2 + a GLU kernel with the compiler's GELU: random GEMMs, and every one of the 2^32 floats as the gate |
 | `test/epicheck.cpp` | the output-epilogue kernels bit for bit against v2 + a conversion kernel, or the exact int8 sum (+ an add / GLU kernel for the fused ones) |
 | `host/frank_wmma.h`, `host/frank_wmma.cpp` | a host API for callers with f32 / f16 / bf16 activations and row-major weights: fp8 quantization straight into the fragment layout (row scales, one batch scale, optional power-of-two scales and kept channels), hipBLASLt's split of K and its post-split sum, code-object loading and launches (`docs/HOST.md`); it changes values against an f16 / int8 GEMM |
 | `host/frank_ref.hpp` | the host API's numerics on the CPU (exact except the GEMM's own sum) |
@@ -38,6 +40,7 @@ build/epicheck build/frank_v2_bf16.co frank_fp8_gemm_bf16 28672 10792 5376   # a
 build/epicheck build/frank_v2_i8_f16.co frank_i8_gemm_f16 5120 12000 5120      # against the exact int8 sum
 build/refcheck                                            # the host API's CPU reference (no GPU)
 build/bf16glucheck build/frank_bf16_glu.co 28672 1024 5376   # bf16 GEMM + SwiGLU against hipBLASLt + a GLU kernel; "all": every gate value
+build/gelucheck build/frank_v2_geglu.co build/frank_v2.co all   # fp8 GEMM + GeGLU: every float as the gate; "15360 2048 3968": a random GEMM (F N K)
 test/run-standalone-checks.sh                             # the host API and the row / token tails on the GPU
 ```
 

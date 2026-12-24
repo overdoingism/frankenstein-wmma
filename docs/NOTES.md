@@ -220,3 +220,11 @@ kernel: `test/epimatrix.sh`'s edge shapes (50 runs: C in place, null token scale
 
 The add kernel reads C two batches of four stores ahead, so its loads overlap the stores; the GLU's silu costs about 0.19 ms over
 the plain f32 epilogue at this shape, less than the separate kernel's pass over twice the output.
+
+## The fp8 GEMM with a GeGLU (2026-12-25)
+
+`tools/mkv1.py --frag --glu --gelu` (`frank_v2_geglu`): `frank_v2_glu` with `gelu(gate) · up`, `gelu(x) = 0.5 x (1 + tanhf(sqrt(2/pi) x
+(1 + 0.044715 x²)))`, for llama.cpp's Gemma FFNs. The epilogue has the ROCm device library's `tanhf` (the same arithmetic in ROCm 10.0
+and 10.2) without its branches: both ranges computed, one selected, 31 instructions a value against 28 for SiLU. `test/gelucheck.cpp`:
+all 2^32 gate values and random GEMMs bit-identical to v2 followed by a GLU kernel with the compiler's GELU. In llama.cpp (Gemma 4 12B,
+K 3840 + 128, F 15360, batches of 2048) the whole prefill is 2-4 % faster than with the GLU as a kernel of its own.
