@@ -52,10 +52,7 @@ hipBLASLt's sources (`HIPBLASLT_SRC`) and a Python environment for TensileLite (
 
 ## Timestamp
 
-Some commits of `main` are timestamped: a manifest of the sha256 of the commit's `git archive` and of each of its files
-carries RFC 3161 timestamps (FreeTSA, DigiCert) and an OpenTimestamps proof, in [`stamps/`](stamps/) (one folder per
-commit; [`stamps/README.md`](stamps/README.md) says how to check them).  A commit cannot carry its own digest, so the
-folder of a stamped commit is added by the commit right after it.  Stamped so far: `409c9fe40b24`.
+Stamped so far: `409c9fe40b24`.
 
 ## References
 
