@@ -213,8 +213,8 @@ if "--glu" in opts:
         "v_fma_f32 {t0}, -{t0}, {t2}, {t3}", "s_wait_alu depctr_va_vcc(0)", "v_div_fmas_f32 {t0}, {t0}, {t1}, {t2}",
         "v_div_fixup_f32 {O}, {t0}, {O}, {X}"]
     GELU = "--gelu" in opts
-    # --act16: the GLU output as f16 rounded to odd (cut after 11 significant bits, the last one set when anything was cut; clamped to
-    # +-65504), dense rows of F two-byte values; the channel amax is that of the f32 values, as without.  Byte offsets and sizes are half of the f32
+    # --act16: the GLU output / 8 as f16 rounded to odd (cut after 11 significant bits, the last one set when anything was cut; clamped to
+    # +-65504, i.e. +-524032 of the output), dense rows of F two-byte values; the channel amax is that of the f32 values, as without.  Byte offsets and sizes are half of the f32
     # output's: D's (4 bytes, 2F rows a token) / 4 instead of / 2
     ACT16 = "--act16" in opts
     if GELU:   # 0.5 x (1 + tanhf(a)), a = t0; s88 = 0xbbbac73d
@@ -283,7 +283,7 @@ if "--glu" in opts:
                       "v_max_num_f32 v200, v200, |v196|", "v_max_num_f32 v201, v201, |v197|"]
             if ACT16:
                 for o in (o0, o1):
-                    out_r += [f"v_max_num_f32 v{o}, 0xc77fe000, v{o}", f"v_min_num_f32 v{o}, 0x477fe000, v{o}", f"v_and_b32 v190, 0x1fff, v{o}",
+                    out_r += [f"v_mul_f32 v{o}, 0x3e000000, v{o}", f"v_max_num_f32 v{o}, 0xc77fe000, v{o}", f"v_min_num_f32 v{o}, 0x477fe000, v{o}", f"v_and_b32 v190, 0x1fff, v{o}",
                               "v_add_nc_u32 v190, 0x1fff, v190", f"v_and_or_b32 v{o}, v190, 0x2000, v{o}", f"v_and_b32 v{o}, 0xffffe000, v{o}"]
                 out_r += [f"v_cvt_f16_f32 v{o0}.l, v{o0}", f"v_cvt_f16_f32 v{o0}.h, v{o1}",
                           f"buffer_store_b32 v{o0}, v184, s[sgprSrdD:sgprSrdD+3], null offen offset:0 scope:SCOPE_CU th:TH_STORE_RT"]

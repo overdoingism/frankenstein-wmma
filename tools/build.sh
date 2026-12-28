@@ -6,6 +6,7 @@
 #   build/frank_v2_gsu.co  v2 with hipBLASLt's split of K in one launch (tools/mkvar.py --gsu; docs/ABI.md, "Split K")
 #   build/frank_v2_glu.co  v2 for a SwiGLU's gate / up weights interleaved, the GLU and its channel amax in the epilogue (--glu)
 #   build/frank_v2_geglu.co  the same for a GeGLU (--glu --gelu; build/gelucheck: its GELU against the compiler's for every float)
+#   build/frank_v2_{glu16,geglu16}.co  the two GLU kernels with the output / 8 as f16, rounded to odd (--act16)
 #   build/frank_v2_{bf16,f16}.co, build/frank_v2_i8_{bf16,f16,f32}.co  v2 (fp8) and its iu8 version with the output epilogue: a
 #                      per-token scale, a bias, output bf16 / f16 / f32 (tools/mkepi.py; docs/ABI.md, "Output epilogue")
 #   build/frank_v2_i8_{addc,glu}.co  the int8 f32 kernel with the residual ADD in the epilogue, and with a SwiGLU's gate / up as one
@@ -39,6 +40,10 @@ python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2_glu.s --frag --gl
 asm build/frank_v2_glu.s frank_v2_glu
 python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2_geglu.s --frag --glu --gelu
 asm build/frank_v2_geglu.s frank_v2_geglu
+python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2_glu16.s --frag --glu --act16
+asm build/frank_v2_glu16.s frank_v2_glu16
+python3 tools/mkv1.py kernels/ref626/frank626.s build/frank_v2_geglu16.s --frag --glu --gelu --act16
+asm build/frank_v2_geglu16.s frank_v2_geglu16
 for t in bf16 f16; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_$t.s --out=$t; asm build/frank_v2_$t.s frank_v2_$t; done
 for t in bf16 f16 f32; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_i8_$t.s --out=$t --i8; asm build/frank_v2_i8_$t.s frank_v2_i8_$t; done
 for f in addc glu; do python3 tools/mkepi.py build/frank_v2.s build/frank_v2_i8_$f.s --out=f32 --i8 --$f; asm build/frank_v2_i8_$f.s frank_v2_i8_$f; done
