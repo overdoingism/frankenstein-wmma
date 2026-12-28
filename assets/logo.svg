@@ -1,0 +1,29 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" role="img" aria-label="frankenstein-wmma: a cute stitched-together monster with hair of matrix cells and two coils">
+  <!-- frankenstein-wmma logo.  Drawn by Claude (AI), 2026-12-28.  -->
+  <defs><clipPath id="badge"><circle cx="256" cy="256" r="244"/></clipPath><clipPath id="head"><path id="h" d="M126 176 Q126 146 156 146 H356 Q386 146 386 176 V388 Q386 436 338 436 H174 Q126 436 126 388 Z"/></clipPath></defs>
+  <circle cx="256" cy="256" r="244" fill="#bfe8f6"/>
+  <path clip-path="url(#badge)" d="M0 352 Q120 402 256 402 T512 352 V512 H0 Z" fill="#8fd0ea"/>
+  <circle cx="256" cy="256" r="244" fill="none" stroke="#2d2a45" stroke-width="13"/>
+  <g transform="translate(17.9 25) scale(.93)">
+  <g stroke="#2d2a45" stroke-width="12" stroke-linejoin="round" stroke-linecap="round">
+    <path d="M168 130 V72 M344 130 V72" fill="none" stroke-width="16"/><circle cx="168" cy="58" r="20" fill="#e3e8f1"/><circle cx="344" cy="58" r="20" fill="#e3e8f1"/>
+    <path d="M192 58 L226 40 L238 76 L274 38 L286 76 L320 58" fill="none" stroke-width="23"/><path d="M192 58 L226 40 L238 76 L274 38 L286 76 L320 58" fill="none" stroke="#ffd94f" stroke-width="10"/>
+  </g>
+  <g fill="none" stroke="#ffb52e" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"><path d="M52 266 L38 250 M46 318 H26 M52 370 L38 386 M460 266 L474 250 M466 318 H486 M460 370 L474 386"/></g>
+  <g stroke="#2d2a45" stroke-width="12" stroke-linejoin="round">
+    <rect x="84" y="302" width="50" height="32" fill="#bcc3d2"/><rect x="64" y="286" width="27" height="64" rx="9" fill="#e3e8f1"/>
+    <rect x="378" y="302" width="50" height="32" fill="#bcc3d2"/><rect x="421" y="286" width="27" height="64" rx="9" fill="#e3e8f1"/>
+  </g>
+  <use href="#h" fill="#8fd694"/>
+  <g clip-path="url(#head)"><rect x="320" y="376" width="80" height="70" fill="#79c6dc"/><rect x="110" y="330" width="58" height="120" fill="#c4e88f" opacity="0"/>
+    <g fill="none" stroke="#2d2a45" stroke-linecap="round" stroke-width="7"><path d="M400 376 H334 Q320 376 320 390 V446"/><path d="M346 367 V386 M370 367 V386 M311 404 H330"/></g></g>
+  <use href="#h" fill="none" stroke="#2d2a45" stroke-width="13" stroke-linejoin="round"/>
+  <g stroke="#2d2a45" stroke-width="10" stroke-linejoin="round"><rect x="114.0" y="114" width="47.4" height="38" fill="#514775"/><rect x="161.4" y="114" width="47.4" height="38" fill="#6a5d99"/><rect x="208.8" y="114" width="47.4" height="38" fill="#514775"/><rect x="256.2" y="114" width="47.4" height="38" fill="#3fb6d6"/><rect x="303.6" y="114" width="47.4" height="38" fill="#514775"/><rect x="351.0" y="114" width="47.4" height="38" fill="#6a5d99"/><rect x="114.0" y="152" width="47.4" height="52" fill="#6a5d99"/><rect x="161.4" y="152" width="47.4" height="38" fill="#3fb6d6"/><rect x="208.8" y="152" width="47.4" height="52" fill="#6a5d99"/><rect x="256.2" y="152" width="47.4" height="38" fill="#514775"/><rect x="303.6" y="152" width="47.4" height="52" fill="#6a5d99"/><rect x="351.0" y="152" width="47.4" height="38" fill="#514775"/></g>
+  <path d="M196 228 Q226 219 268 230 M211 215 L214 236 M232 212 L233 235 M252 215 L250 238" fill="none" stroke="#2d2a45" stroke-width="7" stroke-linecap="round"/>
+  <g stroke="#2d2a45" stroke-width="10" fill="#fff"><circle cx="194" cy="292" r="39"/><circle cx="318" cy="292" r="33"/></g>
+  <circle cx="200" cy="296" r="25" fill="#2d2a45"/><circle cx="312" cy="296" r="21" fill="#2d2a45"/>
+  <circle cx="209" cy="286" r="9" fill="#fff"/><circle cx="320" cy="288" r="7.5" fill="#fff"/><circle cx="191" cy="307" r="4.5" fill="#fff"/><circle cx="305" cy="305" r="4" fill="#fff"/>
+  <ellipse cx="152" cy="350" rx="18" ry="10" fill="#f7a3b5"/><ellipse cx="360" cy="350" rx="18" ry="10" fill="#f7a3b5"/>
+  <path d="M204 374 Q256 404 308 374" fill="none" stroke="#2d2a45" stroke-width="10" stroke-linecap="round"/><path d="M268 388 L292 381 L285 404 Z" fill="#fff" stroke="#2d2a45" stroke-width="7" stroke-linejoin="round"/>
+  </g>
+</svg>
