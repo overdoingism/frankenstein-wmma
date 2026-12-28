@@ -36,6 +36,9 @@
 # (1 + 0.044715 x x))).  tanhf is the ROCm device library's (the same arithmetic in ROCm 10.0 and 10.2) without its branches: both of its
 # ranges are computed and one is selected, |a| is capped at 50 (tanhf is 1 from about 9 on) in place of its overflow tests, and the
 # factor 2 of exp(2 |a|) sits in the constants (exact).  test/gelucheck.cpp compares it with the library's for every float.
+# --act16 (with --glu, also with --gelu; added 2026-12-28): the GLU output as f16 instead of f32: value / 8, clamped to +-65504 (+-524032 of
+# the output), rounded to odd (cut after 11 significant bits, the last one set when anything was cut), N dense rows of F two-byte values.
+# The channel amax stays that of the f32 output.  The arguments and the launch are the same (docs/ABI.md, "fp8 GEMM with a GLU").
 # v2 also drops the wait between the two K steps of one half-block (added 2026-11-29, corrected 2026-12-02): there
 # s_wait_alu depctr_va_vdst(0) before the WMMAs that read the accumulators of the step before becomes depctr_va_vdst(15), which
 # is no wait at all (15 is the field's no-wait value).  That is safe because in the kernel's expert scheduling mode (SCHED_MODE
@@ -213,9 +216,7 @@ if "--glu" in opts:
         "v_fma_f32 {t0}, -{t0}, {t2}, {t3}", "s_wait_alu depctr_va_vcc(0)", "v_div_fmas_f32 {t0}, {t0}, {t1}, {t2}",
         "v_div_fixup_f32 {O}, {t0}, {O}, {X}"]
     GELU = "--gelu" in opts
-    # --act16: the GLU output / 8 as f16 rounded to odd (cut after 11 significant bits, the last one set when anything was cut; clamped to
-    # +-65504, i.e. +-524032 of the output), dense rows of F two-byte values; the channel amax is that of the f32 values, as without.  Byte offsets and sizes are half of the f32
-    # output's: D's (4 bytes, 2F rows a token) / 4 instead of / 2
+    # --act16 (the header above): byte offsets and sizes are half of the f32 output's: D's (4 bytes, 2F rows a token) / 4 instead of / 2
     ACT16 = "--act16" in opts
     if GELU:   # 0.5 x (1 + tanhf(a)), a = t0; s88 = 0xbbbac73d
         SILU = [

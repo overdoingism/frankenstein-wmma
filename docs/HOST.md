@@ -152,7 +152,7 @@ residual addition fused into the GEMM: the same formulas, in the same order, and
 - **Routed MoE experts** (grouped GEMMs over expert ids): no grouped kernel, and converting expert weights to fp8 per batch
   costs more than it saves at the few tokens each expert gets.
 - **BF16 or f16 GEMMs**: bf16 and f16 are input types only; every GEMM here is fp8 x fp8.
-- **Gated activations**: the fused SwiGLU and GeGLU kernels (`frank_v2_glu`, `frank_v2_geglu`; `tools/mkv1.py`): the host API does not drive
+- **Gated activations**: the fused SwiGLU and GeGLU kernels (`frank_v2_glu`, `frank_v2_geglu` and, with f16 output, `frank_v2_glu16`, `frank_v2_geglu16`; `docs/ABI.md`, "fp8 GEMM with a GLU"): the host API does not drive
   them; a caller can launch them per `docs/ABI.md` with weights interleaved by four rows.
 - **The output epilogue kernels** (bf16 / f16 output, per-token scale, bias) and the int8 kernels: not driven by the host API.
 - **Per-token or per-block activation scales**: one scale per batch (the GEMM's B scale is one value).

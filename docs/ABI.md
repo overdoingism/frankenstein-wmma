@@ -89,6 +89,38 @@ So the shapes of a projection split over several GPUs (20 or 24 rows per card), 
 are not multiples of 16 need no other kernel. `test/run-standalone-checks.sh` checks v2 against the reference kernel and against
 hipBLASLt (one pass and split) at such shapes (`M` 1 .. 8192 with 20, 24, 260, 324, 1001, `N` 1 .. 2048 with 33, 65, 683).
 
+## fp8 GEMM with a GLU (`frank_v2_glu`, `frank_v2_geglu`, `frank_v2_glu16`, `frank_v2_geglu16`; added 2026-11-29, 12-25 and 12-28)
+
+v2 for the gate and up projections of a SwiGLU or GeGLU FFN as one GEMM, the GLU in its epilogue (`tools/mkv1.py --frag --glu`, `--gelu` for the
+GeGLU, `--act16` for f16 output). Symbol `frank_fp8_gemm`, the 64-byte arguments and the fragment layout as v2.
+
+```
+y[n][r]       = alpha_vec[r] * scale_b * sum_k A[r][k] * B[n][k]            r < M = 2F, as v2's D
+v[n][2q + j]  = act(y[n][4q + j]) * y[n][4q + 2 + j]                        j = 0, 1; q < F / 2
+out[n][c]     = v[n][c]                                                     f32   (glu, geglu)
+              = f16_odd(clamp(v[n][c] / 8, -65504, 65504))                  f16   (glu16, geglu16)
+amax[c]       = max(amax[c], max_n |v[n][c]|)                               the bits of an f32, by an atomic max of u32
+```
+
+- `act`: `silu(x) = x / (1 + expf(-x))` (glu), `gelu(x) = 0.5 x (1 + tanhf(sqrt(2/pi) x (1 + 0.044715 x x)))` (geglu), with the arithmetic of the HIP
+  compiler's `expf` and `tanhf`.
+- `A`: the `M = 2F` weight rows in groups of four, then in the fragment layout: rows `4q`, `4q + 1` are the gate channels `2q`, `2q + 1`, rows
+  `4q + 2`, `4q + 3` the up channels `2q`, `2q + 1`. `alpha_vec` (`2F` values) in the same order.
+- `D` (offset 0) is `out`: `N` dense rows of `F` values, 4 or 2 bytes each. Nothing beyond the `N` rows is written.
+- `C` (offset 8) is `amax`: `F` u32, set to 0 by the caller (or to the maxima so far). It is of `v`, before the division by 8, for the f16 kernels too.
+- Conditions: `F % 64 == 0`, `K % 64 == 0`, any `N` >= 1, `beta` 0; `out` below 4 GB.
+- Launch: one-dimensional grid of `(2F / 128) * ceil(N / 128)` workgroups of 128 threads.
+- `f16_odd`: the value cut after f16's 11 significant bits, with the last kept bit set when anything was cut (rounding to odd). Rounding such a value on
+  to 9 significant bits or fewer gives the same as rounding `v` itself, so a caller that converts `out` to fp8 with a power-of-two scale gets the fp8 values
+  the f32 output would have given; the exception is f16's subnormals (`|v|` below 2^-11), which are rounded to nearest from the cut value.
+- A caller of the f16 kernels multiplies by 8 when it reads `out` (or puts the 8 into its next scale). The range is ±524,032 of `v`; beyond it values are
+  clamped, and so is a NaN (it comes out as -65504).
+
+Bits: `glu` and `geglu` equal v2 over the same rows followed by a GLU kernel with that `act` (`test/gelucheck.cpp` for the GeGLU: every float as the gate).
+`glu16` and `geglu16` equal those followed by the conversion above. That was compared inside llama.cpp's prefill (Llama-Frankenstein's
+`FRANK_KQ_BLAS_EXT_CHECK=1`), output and channel maxima, on Qwen3.8-27B (`F` 17408, `K` 5248, `N` 400, 1904 and 2048), Gemma 4 12B (`F` 15360, `K` 3968,
+`N` 400, 904 and 2048) and Gemma 4 E2B (`F` 6144, `K` 1664, `N` 2048); no test program in this repository covers them.
+
 ## Output epilogue (`frank_v2_bf16`, `frank_v2_f16`, `frank_v2_i8_*`; added 2026-12-02)
 
 v2 with an epilogue that writes the final tensor (`tools/mkepi.py`; requested for an fp8 / int8 `Linear` in a diffusion model,

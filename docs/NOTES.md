@@ -228,3 +228,20 @@ the plain f32 epilogue at this shape, less than the separate kernel's pass over 
 and 10.2) without its branches: both ranges computed, one selected, 31 instructions a value against 28 for SiLU. `test/gelucheck.cpp`:
 all 2^32 gate values and random GEMMs bit-identical to v2 followed by a GLU kernel with the compiler's GELU. In llama.cpp (Gemma 4 12B,
 K 3840 + 128, F 15360, batches of 2048) the whole prefill is 2-4 % faster than with the GLU as a kernel of its own.
+
+## The GLU output as f16 (2026-12-28)
+
+`tools/mkv1.py --frag --glu --act16` and `--glu --gelu --act16` (`frank_v2_glu16`, `frank_v2_geglu16`): the two GLU kernels for a caller that converts
+the GLU output to fp8 for its next GEMM (the down projection) and needs no more than that from it: 2 bytes a value written and read instead of 4. The main
+loop is the same; the epilogue has 7 more instructions a value and one conversion, and stores half as much.
+
+- f16 and not bf16: `gfx1201` converts f32 to f16 and back in one instruction and has no f32 → bf16 conversion, and f16 keeps 11 significant bits against 8.
+- Rounded to odd, so that the caller's second rounding, to fp8, gives what one rounding of the f32 value would have given (S. Boldo, G. Melquiond, see the
+  README's references).
+- Divided by 8, always: f16 ends at 65504 and a GLU's product has no bound. The largest activations seen in five models are below 3,600, so a fixed factor
+  leaves ample room without a check per batch. Its price is at the bottom: values next to 0 become f16 subnormals. In a prefill of Qwen3.8-27B 0.015 % of the
+  fp8 values made from the f16 activations differ (0.0004 % without the factor).
+
+In llama.cpp, with the other kernels that make fp8 activations (norms and gates) writing f16 as well, the whole prefill of Qwen3.8-27B (UD-Q4_K_XL) is
+1.1 / 0.7 % faster at 2K / 8K tokens on one R9700 at 240 W and 1.0 / 0.9 % on another at 210 W. Less than the kernels save on their own: at the power limit
+the GEMMs' clock falls a little when the rest gets shorter.
