@@ -1,4 +1,4 @@
-<img src="assets/logo.svg" alt="The frankenstein-wmma logo: a cute stitched-together monster with hair of matrix cells and two coils" width="170" align="right">
+<img src="assets/logo.svg" alt="The frankenstein-wmma logo: a cute stitched-together monster with hair of matrix cells and two coils" width="200" align="right">
 
 # frankenstein-wmma
 
