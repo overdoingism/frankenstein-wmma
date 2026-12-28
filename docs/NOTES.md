@@ -243,5 +243,5 @@ loop is the same; the epilogue has 7 more instructions a value and one conversio
   fp8 values made from the f16 activations differ (0.0004 % without the factor).
 
 In llama.cpp, with the other kernels that make fp8 activations (norms and gates) writing f16 as well, the whole prefill of Qwen3.8-27B (UD-Q4_K_XL) is
-1.1 / 0.7 % faster at 2K / 8K tokens on one R9700 at 240 W and 1.0 / 0.9 % on another at 210 W. Less than the kernels save on their own: at the power limit
+1.1 / 0.7 % faster at 2K / 8K tokens on one R9700 and 1.0 / 0.9 % on another. Less than the kernels save on their own: at the power limit
 the GEMMs' clock falls a little when the rest gets shorter.

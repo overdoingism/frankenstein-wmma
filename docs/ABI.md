@@ -240,7 +240,7 @@ by the GLU, which is what `test/bf16glucheck.cpp` checks. Against the plain layo
 (`M` 28672, `K` 5376, random operands), and the rms error to the exact result is the same (3.4322e-3 both). `silu` is a six-instruction sequence
 whose 65,536 possible bf16 results are all equal to the formula above (`bf16glucheck CO all`).
 
-Speed (one R9700, 240 W, `M` 28672, `N` 15041, `K` 5376, sustained): 42.5-44.7 ms, against 44.6-46.8 ms for hipBLASLt followed by a GLU
+Speed (one R9700, `M` 28672, `N` 15041, `K` 5376, sustained): 42.5-44.7 ms, against 44.6-46.8 ms for hipBLASLt followed by a GLU
 kernel (-4.3 to -5.0 %) and 43.3-45.1 ms for hipBLASLt alone (the fused kernel writes half as much).
 
 ### f32 output, separate weights (`frank_bf16_glu_f32`; added 2026-12-23)
@@ -274,5 +274,5 @@ out[n][c] = x / (1 + expf(-x)) * u[n][c],  x = g[n][c]                          
 
 Bits: those of the two `hipblasGemmEx` calls followed by ggml-cuda's GLU kernel, where these calls run that same kernel (checked for `K` 4096 .. 5376,
 `F` 9728 .. 21504, `N` 96 .. 8192: `test/bf16gluf32check.cpp`): a workgroup takes 64 channels and staggers its start in `K` as the separate GEMM's
-workgroup of 128 rows does. Smaller matrices or fewer tokens run other hipBLASLt kernels, which sum in another order. Speed (one R9700, 240 W, random
+workgroup of 128 rows does. Smaller matrices or fewer tokens run other hipBLASLt kernels, which sum in another order. Speed (one R9700, random
 operands, sustained): `F` 14336, `N` 2048, `K` 4096 4.87 ms against 5.41 (-10 %); 17920, 2048, 5120 7.84 against 8.31 (-6 %).
