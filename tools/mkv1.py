@@ -213,6 +213,10 @@ if "--glu" in opts:
         "v_fma_f32 {t0}, -{t0}, {t2}, {t3}", "s_wait_alu depctr_va_vcc(0)", "v_div_fmas_f32 {t0}, {t0}, {t1}, {t2}",
         "v_div_fixup_f32 {O}, {t0}, {O}, {X}"]
     GELU = "--gelu" in opts
+    # --act16: the GLU output as f16 rounded to odd (cut after 11 significant bits, the last one set when anything was cut; clamped to
+    # +-65504), dense rows of F two-byte values; the channel amax is that of the f32 values, as without.  Byte offsets and sizes are half of the f32
+    # output's: D's (4 bytes, 2F rows a token) / 4 instead of / 2
+    ACT16 = "--act16" in opts
     if GELU:   # 0.5 x (1 + tanhf(a)), a = t0; s88 = 0xbbbac73d
         SILU = [
             "v_mul_f32 {t0}, 0x3d372713, {X}", "v_mul_f32 {O}, 0x3f4c422a, {X}", "v_fma_f32 {t0}, {X}, {t0}, 1.0", "v_mul_f32 {t0}, {O}, {t0}",
@@ -251,16 +255,16 @@ if "--glu" in opts:
                       "// element (token, 2q) at byte (token F + 2q) 4 = D's / 2; the SRD's base goes back to the output's start (D's",
                       "// wg1 tile offset 128 wg1 StrideD1 4 off), its size N F 4 (a partial last tile's stores beyond N are dropped), the",
                       "// lane offset v184 carries the tile and moves a token (StrideD1 2) a store; v199: the store's token (amax only below N)",
-                      "v_lshrrev_b32 v184, 1, v141", "v_mov_b32 v200, 0", "v_mov_b32 v201, 0", "v_mov_b32 v199, v133",
+                      f"v_lshrrev_b32 v184, {2 if ACT16 else 1}, v141", "v_mov_b32 v200, 0", "v_mov_b32 v201, 0", "v_mov_b32 v199, v133",
                       "s_mul_i32 s82, s[sgprWorkGroup1], s[sgprStrideD1J]", "s_mul_hi_u32 s83, s[sgprWorkGroup1], s[sgprStrideD1J]",
                       "s_lshl_b64 s[84:85], s[82:83], 9", "s_sub_u32 s[sgprSrdD+0], s[sgprSrdD+0], s84",
-                      "s_subb_u32 s[sgprSrdD+1], s[sgprSrdD+1], s85", "s_lshl_b32 s82, s82, 8", "v_add_nc_u32 v184, s82, v184",
-                      "s_mul_i32 s82, s[sgprSizeJ], s[sgprStrideD1J]", "s_lshl_b32 s[sgprSrdD+2], s82, 1"]
+                      "s_subb_u32 s[sgprSrdD+1], s[sgprSrdD+1], s85", f"s_lshl_b32 s82, s82, {7 if ACT16 else 8}", "v_add_nc_u32 v184, s82, v184",
+                      "s_mul_i32 s82, s[sgprSizeJ], s[sgprStrideD1J]", f"s_lshl_b32 s[sgprSrdD+2], s82, {0 if ACT16 else 1}"]
             if GELU: out_r += ["s_mov_b32 s88, 0xbbbac73d                                 // FRANK gelu: tanh's highest coefficient",
                                "s_wait_alu depctr_sa_sdst(0)"]
             continue
         if l.startswith("s_lshl_b32 s8, s[sgprStrideD1J], 2"):
-            out_r += ["s_lshl_b32 s8, s[sgprStrideD1J], 1                        // FRANK glu: a token of the GLU output",
+            out_r += [f"s_lshl_b32 s8, s[sgprStrideD1J], {0 if ACT16 else 1}                        // FRANK glu: a token of the GLU output",
                       "v_add_nc_u32 v184, s8, v184", "v_add_nc_u32 v199, 1, v199"]
             n_adv += 1
             continue
@@ -276,8 +280,15 @@ if "--glu" in opts:
                 out_r.append(f"v_mul_f32 {O}, {U}, {O}")
             out_r += ["v_cmp_gt_u32 vcc_lo, s[sgprSizeJ], v199", "s_wait_alu depctr_va_vcc(0)",
                       f"v_cndmask_b32 v196, 0, v{o0}, vcc_lo", f"v_cndmask_b32 v197, 0, v{o1}, vcc_lo",
-                      "v_max_num_f32 v200, v200, |v196|", "v_max_num_f32 v201, v201, |v197|",
-                      f"buffer_store_b64 v[{o0}:{o1}], v184, s[sgprSrdD:sgprSrdD+3], null offen offset:0 scope:SCOPE_CU th:TH_STORE_RT"]
+                      "v_max_num_f32 v200, v200, |v196|", "v_max_num_f32 v201, v201, |v197|"]
+            if ACT16:
+                for o in (o0, o1):
+                    out_r += [f"v_max_num_f32 v{o}, 0xc77fe000, v{o}", f"v_min_num_f32 v{o}, 0x477fe000, v{o}", f"v_and_b32 v190, 0x1fff, v{o}",
+                              "v_add_nc_u32 v190, 0x1fff, v190", f"v_and_or_b32 v{o}, v190, 0x2000, v{o}", f"v_and_b32 v{o}, 0xffffe000, v{o}"]
+                out_r += [f"v_cvt_f16_f32 v{o0}.l, v{o0}", f"v_cvt_f16_f32 v{o0}.h, v{o1}",
+                          f"buffer_store_b32 v{o0}, v184, s[sgprSrdD:sgprSrdD+3], null offen offset:0 scope:SCOPE_CU th:TH_STORE_RT"]
+            else:
+                out_r.append(f"buffer_store_b64 v[{o0}:{o1}], v184, s[sgprSrdD:sgprSrdD+3], null offen offset:0 scope:SCOPE_CU th:TH_STORE_RT")
             n_st += 1
             continue
         if l.strip() == "s_branch label_GW_End_1" and n_st == 32:
