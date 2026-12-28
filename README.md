@@ -1,10 +1,12 @@
-<img src="assets/logo.svg" alt="The frankenstein-wmma logo: a cute stitched-together monster with hair of matrix cells and two coils" width="200" align="right">
-
 # frankenstein-wmma
+
+<img src="assets/logo.svg" alt="The frankenstein-wmma logo: a cute stitched-together monster with hair of matrix cells and two coils" width="200" align="right">
 
 Hand-modified WMMA GEMM kernels for AMD RDNA4 (`gfx1201`), fp8 e4m3 (and an int8 version).
 
 Written by Claude (AI). Status: experimental.
+
+<br clear="right">
 
 ## What is here
 
